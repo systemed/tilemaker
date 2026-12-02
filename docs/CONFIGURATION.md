@@ -96,7 +96,7 @@ You can add optional parameters to layers:
 * `combine_polygons_below` - merge adjacent polygons with the same attributes below this zoom level
 * `combine_lines_below` - whether to merge all linestrings in the tile with the same attributes. If not defined, the global setting `combine_below` will be used.
 * `combine_points` - merge points with the same attributes (defaults to `true`: specify `false` to disable)
-* `z_order_ascending` - sort features in ascending order by a numeric value set in the Lua processing script (defaults to `true`: specify `false` for descending order)
+* `z_order_ascending` - sort features in ascending order by a numeric value set in the Lua processing script (defaults to `true`, or to `false` if `feature_limit` is set: specify `false` for descending order). Which order to use depends on how the layer is rendered: see 'Feature order within a tile' below
 * `declutter_below` - thin out point features below this zoom level, so only the most important appear when zoomed out (see 'Decluttering point features' below)
 * `declutter_distance` - how far apart (in pixels) decluttered features should be kept - defaults to 40
 * `declutter_threshold` - the score a feature needs to appear at the layer's `minzoom`; this halves at each subsequent zoom level - defaults to 0 (no threshold)
@@ -135,6 +135,17 @@ In your Lua profile, give each point a `Score()`, typically calculated from OSM 
 Starting at the layer's `minzoom`, tilemaker takes the features whose score is at least `declutter_threshold` (highest score first), and places each one that isn't within `declutter_distance` of a feature already placed. It then moves up a zoom level, halving the threshold so that less important features are included. Anything still unplaced by the time we reach `declutter_below` is written from that zoom level upwards.
 
 A feature whose `MinZoom()` is above the zoom being considered isn't eligible for it. Only point features are decluttered, not lines or polygons.
+
+### Feature order within a tile
+
+Features are written to each layer of a tile sorted by the `ZOrder()` set in your Lua profile. How MapLibre (and Mapbox GL) use this order depends on the style layer:
+
+* Fills and lines are drawn in tile order, so the *last* feature ends up on top. Use the default ascending order and give important features a higher `ZOrder`.
+* Symbols (labels and icons) are placed in tile order, and the first one wins a collision. So the *first* feature is the most visible: use `"z_order_ascending": false` for label and POI layers, as the bundled `place` layer does.
+
+`feature_limit` keeps the first features of each tile, so it defaults to descending order.
+
+If one layer is both drawn and labelled, either write the labels to a separate layer (like `transportation` and `transportation_name` in the bundled profile), or store the value in an attribute and sort in the style with `line-sort-key`/`symbol-sort-key`. Both put a lower key first: underneath for lines, placed first for labels.
 
 ### Additional metadata
 
@@ -207,7 +218,7 @@ To do that, you use these methods:
 * `OsmType()`: get the OSM type of the current object.
 * `IsClosed()`: returns true if the current object is a closed area.
 * `IsMultiPolygon()`: returns true if the current object is a multipolygon.
-* `ZOrder(number)`: Set a numeric value (default 0) used to sort features within a layer. Use this feature to ensure a proper rendering order if the rendering engine itself does not support sorting. Sorting is not supported across layers merged with `write_to`. Features with different z-order are not merged if `combine_below`, `combine_lines_below` or `combine_polygons_below` is used. Use this in conjunction with `feature_limit` to only write the most important (highest z-order) features within a tile. (Values can be -50,000,000 to 50,000,000 and are lossy, particularly beyond -1000 to 1000.)
+* `ZOrder(number)`: Set a numeric value (default 0) used to sort features within a layer. Use this feature to ensure a proper rendering order if the rendering engine itself does not support sorting. Sorting is not supported across layers merged with `write_to`. Features with different z-order are not merged if `combine_below`, `combine_lines_below` or `combine_polygons_below` is used. Use this in conjunction with `feature_limit` to only write the most important (highest z-order) features within a tile. See 'Feature order within a tile' for which order to use for which layers. (Values can be -50,000,000 to 50,000,000 and are lossy, particularly beyond -1000 to 1000.)
 * `MinZoom(zoom)`: set the minimum zoom level (0-15) at which this object will be written. Note that the JSON layer configuration minimum still applies (so `:MinZoom(5)` will have no effect if your layer only starts at z6).
 * `Score(number)`: set how important this point feature is (a whole number; anything else is rounded down), so that tilemaker can decide which zoom level to show it from. Only meaningful for points (i.e. features written with `Layer` for a node, or `LayerAsCentroid`) in a layer with `declutter_below` set - see 'Decluttering point features' below.
 * `Length()` and `Area()`: return the length (metres)/area (square metres) of the current object. Requires Boost 1.67+.
