@@ -3,6 +3,11 @@
 -- Copyright (c) 2016, KlokanTech.com & OpenMapTiles contributors.
 -- Used under CC-BY 4.0
 
+-- Speed: tilemaker's functions and the standard library as locals (a global is a table lookup per use).
+-- tilemaker registers its functions after loading this file, so they are picked up in init_function.
+local tonumber, ipairs, pairs, math, string, table = tonumber, ipairs, pairs, math, string, table
+local Find, Holds, Layer, LayerAsCentroid, Attribute, AttributeNumeric, AttributeInteger, AttributeBoolean, MinZoom, ZOrder, IsClosed, Area, Centroid, NextRelation, FindInRelation, Accept, MercatorArea, MinZoomByArea
+
 --------
 -- Alter these lines to control which languages are written for place/streetnames
 --
@@ -16,8 +21,24 @@ default_language_attribute = "name_int"
 additional_languages = { }
 --------
 
+-- way_function only reads tags (and IsClosed/NextRelation) and calls tilemaker's functions: tilemaker may replay it
+way_memo = true
+-- Tag values way_function only tests for being empty and copies unchanged into these attributes:
+-- the memo replays such ways with each way's own value
+-- (ref: also its length, into ref_length)
+-- name: only without other languages, as SetNameAttributes then compares them with name
+local name_memo = (preferred_language == nil and #additional_languages == 0) and { preferred_language_attribute } or nil
+way_memo_values = { name = name_memo, ["addr:housenumber"] = { "housenumber" }, ref = { "ref", ref_length = "length" } }
+-- way_function uses NextRelation() only to test for a relation, and the relations' tags only through FindInRelation
+way_memo_relations = true
+-- node_function, likewise (the same tags: node_function only tests them for being empty and copies them unchanged)
+node_memo = true
+node_memo_values = { name = name_memo, ["addr:housenumber"] = { "housenumber" } }
+
 -- Enter/exit Tilemaker
 function init_function(name,is_first)
+	Find, Holds, Layer, LayerAsCentroid, Attribute, AttributeNumeric, AttributeInteger, AttributeBoolean, MinZoom, ZOrder, IsClosed, Area, Centroid, NextRelation, FindInRelation, Accept, MercatorArea, MinZoomByArea =
+		_G.Find, _G.Holds, _G.Layer, _G.LayerAsCentroid, _G.Attribute, _G.AttributeNumeric, _G.AttributeInteger, _G.AttributeBoolean, _G.MinZoom, _G.ZOrder, _G.IsClosed, _G.Area, _G.Centroid, _G.NextRelation, _G.FindInRelation, _G.Accept, _G.MercatorArea, _G.MinZoomByArea
 end
 function exit_function()
 end
@@ -44,6 +65,25 @@ ZRES10 = 152.9
 ZRES11 = 76.4
 ZRES12 = 38.2
 ZRES13 = 19.1
+-- Their squares, worked out once (same values as ZRESn^2 at each use)
+local ZRES0SQ = ZRES0^2
+local ZRES1SQ = ZRES1^2
+local ZRES2SQ = ZRES2^2
+local ZRES3SQ = ZRES3^2
+local ZRES4SQ = ZRES4^2
+local ZRES5SQ = ZRES5^2
+local ZRES6SQ = ZRES6^2
+local ZRES7SQ = ZRES7^2
+local ZRES8SQ = ZRES8^2
+local ZRES9SQ = ZRES9^2
+local ZRES10SQ = ZRES10^2
+local ZRES11SQ = ZRES11^2
+local ZRES12SQ = ZRES12^2
+local ZRES13SQ = ZRES13^2
+-- Area thresholds for zoom 1, 2... 13 (see SetMinZoomByAreaWithLimit)
+local ZRESSQ = { ZRES0SQ, ZRES1SQ, ZRES2SQ, ZRES3SQ, ZRES4SQ, ZRES5SQ, ZRES6SQ, ZRES7SQ, ZRES8SQ, ZRES9SQ, ZRES10SQ, ZRES11SQ, ZRES12SQ }
+-- way_function compares MercatorArea() only with these (see way_memo)
+way_memo_area = { ZRES6SQ }
 
 -- The height of one floor, in meters
 BUILDING_FLOOR_HEIGHT = 3.66
@@ -52,8 +92,8 @@ INVALID_ZOOM = 99
 
 -- Process node/way tags
 aerodromeValues = Set { "international", "public", "regional", "military", "private" }
-unpavedValues = Set { "unpaved", "artificial_turf", "clay", "compacted", "crushed_limestone", "dirt", "dirt/sand", "earth", "fine_gravel", "grass", "grass_paver", "gravel", "gravel_turf", "ground", "ice", "mud", "pebblestone", "rock", "rocky", "rocks", "salt", "sand", "shells", "snow", "soil", "stepping_stones", "stone", "woodchips" }
-pavedValues = Set { "paved", "acrylic", "asphalt", "brick", "bricks", "cement", "chipseal", "cobblestone", "concrete", "concrete:lanes", "concrete:plates", "granite", "interlock", "metal", "metal_grid", "paving_stones", "plastic", "rubber", "sett", "tartan", "unhewn_cobblestone", "wood", "grade1" }
+unpavedValues = Set { "unpaved", "artificial_turf", "clay", "carpet", "compacted", "crushed_limestone", "dirt", "dirt/sand", "earth", "fine_gravel", "grass", "grass_paver", "gravel", "ground", "ice", "laterite", "mud", "pebblestone", "rock", "rocky", "rocks", "salt", "sand", "shells", "snow", "soil", "stepping_stones", "stone", "woodchips" }
+pavedValues = Set { "paved", "acrylic", "asphalt", "brick", "bricks", "cement", "chipseal", "cobblestone", "cobblestone:flattened", "concrete", "concrete:lanes", "concrete:plates", "fibre_reinforced_polymer_grate", "granite", "interlock", "metal", "metal_grid", "paving_stones", "paving_stones:lanes", "plastic", "resin_bound", "rubber", "sett", "tartan", "tiles", "unhewn_cobblestone", "wood" }
 
 -- Process node tags
 
@@ -70,6 +110,31 @@ function capitalLevel(capital)
 		return nil
 	end
 	return capital_al
+end
+
+-- Places that aren't decluttered (written to "place" through the "place_region" layer)
+regionPlaces = Set { "continent", "country", "state", "province", "island" }
+
+-- Importance of a city, town, village... for decluttering (Score) and the order of labels in a tile (ZOrder):
+-- the population plus a bonus by type, or a typical population where there is none
+function placeScore(place, population, capital_al)
+	local score = 0
+	if population then
+		if     capital_al == 2   then score = 1000000 + population
+		elseif place == "city"   then score = 10000 + population
+		elseif place == "town"   then score = 2000 + population
+		elseif place == "village" then score = 500 + population
+		else score = population end
+	else
+		if     capital_al == 2   then score = 5000000
+		elseif place == "city"   then score = 200000
+		elseif place == "town"   then score = 17000
+		elseif place == "village" or place == "suburb" or place == "quarter" then score = 1500
+		elseif place == "neighbourhood" then score = 500
+		elseif place == "hamlet" or place == "locality" then score = 100
+		end
+	end
+	return score
 end
 
 -- Calculate rank for place nodes
@@ -179,7 +244,15 @@ function node_function()
 		elseif place == "island"      then mz=12
 		end
 
-		Layer("place", false)
+		if regionPlaces[place] then
+			Layer("place_region", false)
+		else
+			-- the most important first in the tile (z_order_ascending false), so that renderers place their labels first
+			local score = placeScore(place, tonumber(Find("population")), capital)
+			Layer("place", false)
+			Score(score)
+			ZOrder(math.floor(math.log(score + 1) / math.log(10) * 16))
+		end
 		Attribute("class", place)
 		MinZoom(mz)
 		if rank then AttributeInteger("rank", rank) end
@@ -271,6 +344,10 @@ poiTags         = { aerialway = Set { "station" },
 					sport = Set { "american_football", "archery", "athletics", "australian_football", "badminton", "baseball", "basketball", "beachvolleyball", "billiards", "bmx", "boules", "bowls", "boxing", "canadian_football", "canoe", "chess", "climbing", "climbing_adventure", "cricket", "cricket_nets", "croquet", "curling", "cycling", "disc_golf", "diving", "dog_racing", "equestrian", "fatsal", "field_hockey", "free_flying", "gaelic_games", "golf", "gymnastics", "handball", "hockey", "horse_racing", "horseshoes", "ice_hockey", "ice_stock", "judo", "karting", "korfball", "long_jump", "model_aerodrome", "motocross", "motor", "multi", "netball", "orienteering", "paddle_tennis", "paintball", "paragliding", "pelota", "racquet", "rc_car", "rowing", "rugby", "rugby_league", "rugby_union", "running", "sailing", "scuba_diving", "shooting", "shooting_range", "skateboard", "skating", "skiing", "soccer", "surfing", "swimming", "table_soccer", "table_tennis", "team_handball", "tennis", "toboggan", "volleyball", "water_ski", "yoga" },
 					tourism = Set { "alpine_hut", "aquarium", "artwork", "attraction", "bed_and_breakfast", "camp_site", "caravan_site", "chalet", "gallery", "guest_house", "hostel", "hotel", "information", "motel", "museum", "picnic_site", "theme_park", "viewpoint", "zoo" },
 					waterway = Set { "dock" } }
+-- poiTags keys in alphabetical order: GetPOIRank tries them in this order, and the first key an object has decides its class
+poiTagOrder     = {}
+for k in pairs(poiTags) do poiTagOrder[#poiTagOrder+1] = k end
+table.sort(poiTagOrder)
 
 -- POI "class" values: based on https://github.com/openmaptiles/openmaptiles/blob/master/layers/poi/poi.yaml
 poiClasses      = { townhall="town_hall", public_building="town_hall", courthouse="town_hall", community_centre="town_hall",
@@ -420,7 +497,7 @@ function way_function()
 	if landuse == "meadow" and Find("meadow")=="agricultural" then landuse="farmland" end
 
 	if place == "island" then
-		LayerAsCentroid("place")
+		LayerAsCentroid("place_region")
 		Attribute("class", place)
 		MinZoom(10)
 		local pop = tonumber(Find("population")) or 0
@@ -742,8 +819,8 @@ function way_function()
 			Layer("landuse", true)
 			Attribute("class", l)
 			if l=="residential" then
-				if MercatorArea()<ZRES8^2 then MinZoom(8)
-				else SetMinZoomByArea() end
+				if MercatorArea()>ZRES6SQ then SetMinZoomByArea()
+				else MinZoom(8) end
 			else MinZoom(11) end
 			write_name = true
 		end
@@ -870,17 +947,7 @@ function SetBrunnelAttributes()
 	end
 end
 
--- Area of the feature in Web Mercator square metres.
-function MercatorArea()
-	local area = Area()
-	if area == 0 then return 0 end
-	local centre = Centroid("centroid")
-	if centre == nil then return area end
-	-- Clamp to the Web Mercator cutoff: beyond it nothing is rendered anyway
-	local lat = math.min(math.abs(centre[1]), 85.05112878)
-	local coslat = math.cos(math.rad(lat))
-	return area / (coslat * coslat)
-end
+-- MercatorArea() is provided by tilemaker (Web Mercator square metres)
 
 -- Set minimum zoom level by area
 function SetMinZoomByArea()
@@ -889,21 +956,9 @@ end
 
 -- Set minimum zoom level by area but not below given minzoom
 function SetMinZoomByAreaWithLimit(minzoom)
-	local area=MercatorArea()
-	if     minzoom <= 1 and area>ZRES0^2  then MinZoom(1)
-	elseif minzoom <= 2 and area>ZRES1^2  then MinZoom(2)
-	elseif minzoom <= 3 and area>ZRES2^2  then MinZoom(3)
-	elseif minzoom <= 4 and area>ZRES3^2  then MinZoom(4)
-	elseif minzoom <= 5 and area>ZRES4^2  then MinZoom(5)
-	elseif minzoom <= 6 and area>ZRES5^2  then MinZoom(6)
-	elseif minzoom <= 7 and area>ZRES6^2  then MinZoom(7)
-	elseif minzoom <= 8 and area>ZRES7^2  then MinZoom(8)
-	elseif minzoom <= 9 and area>ZRES8^2  then MinZoom(9)
-	elseif minzoom <= 10 and area>ZRES9^2  then MinZoom(10)
-	elseif minzoom <= 11 and area>ZRES10^2 then MinZoom(11)
-	elseif minzoom <= 12 and area>ZRES11^2 then MinZoom(12)
-	elseif minzoom <= 13 and area>ZRES12^2 then MinZoom(13)
-	else                      MinZoom(14) end
+	-- The first zoom z >= minzoom whose pixel area the feature exceeds (ZRESSQ[z]), else 14:
+	-- worked out by tilemaker, so that way_function stays replayable (see way_memo)
+	MinZoomByArea(minzoom, ZRESSQ)
 end
 
 -- Calculate POIs (typically rank 1-4 go to 'poi' z12-14, rank 5+ to 'poi_detail' z14)
@@ -912,9 +967,10 @@ function GetPOIRank()
 	local k,list,v,class,rank
 
 	-- Can we find the tag?
-	for k,list in pairs(poiTags) do
-		if list[Find(k)] then
-			v = Find(k)	-- k/v are the OSM tag pair
+	for _,k in ipairs(poiTagOrder) do
+		list = poiTags[k]
+		v = Find(k)	-- k/v are the OSM tag pair
+		if list[v] then
 			class = poiClasses[v] or poiTagsAsClass[k] or v
 			rank  = poiClassRanks[class] or 25
 			subclassKey = poiSubClasses[v]
