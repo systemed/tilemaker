@@ -264,22 +264,6 @@ static bool pointInTileExtent(const pair<int,int> &xy, const TileBbox &bbox) {
 }
 
 template<class Backend>
-void writePoints(
-	const AttributeStore& attributeStore,
-	const SharedData& sharedData,
-	typename Backend::LayerBuilder& vtLayer,
-	const OutputObjectID& oo,
-	unsigned zoom,
-	const std::vector<std::pair<int,int>>& points,
-	MvtAttributeMemo* attrMemo
-) {
-	if (verbose && points.size() > 1)
-		std::cout << "Merging " << points.size() << " points into a multipoint" << std::endl;
-
-	writePointFeature<Backend>(vtLayer, sharedData.config.includeID, oo, points, attributeStore, zoom, attrMemo);
-}
-
-template<class Backend>
 void ProcessObjects(
 	TileDataSource* source,
 	const AttributeStore& attributeStore,
@@ -352,8 +336,11 @@ void ProcessObjects(
 				if (pointInTileExtent(xy, bbox)) multipoint.push_back(xy);
 			}
 
-			if (!multipoint.empty())
-				writePoints<Backend>(attributeStore, sharedData, vtLayer, oo, zoom, multipoint, attrMemo);
+			if (!multipoint.empty()) {
+				if (verbose && multipoint.size() > 1)
+					std::cout << "Merging " << multipoint.size() << " points into a multipoint" << std::endl;
+				writePointFeature<Backend>(vtLayer, sharedData.config.includeID, oo, multipoint, attributeStore, zoom, attrMemo);
+			}
 			oo = *jt;
 		} else {
 			Geometry g;
@@ -419,10 +406,10 @@ void ProcessObjects(
 		if (combinePoints) {
 			std::vector<std::pair<int,int>> multipoint;
 			for (size_t i : representatives) multipoint.push_back(group.points[i]);
-			writePoints<Backend>(attributeStore, sharedData, vtLayer, group.objects[representatives.front()], zoom, multipoint, attrMemo);
+			writePointFeature<Backend>(vtLayer, sharedData.config.includeID, group.objects[representatives.front()], multipoint, attributeStore, zoom, attrMemo);
 		} else {
 			for (size_t i : representatives)
-				writePoints<Backend>(attributeStore, sharedData, vtLayer, group.objects[i], zoom, { group.points[i] }, attrMemo);
+				writePointFeature<Backend>(vtLayer, sharedData.config.includeID, group.objects[i], { group.points[i] }, attributeStore, zoom, attrMemo);
 		}
 	}
 }
