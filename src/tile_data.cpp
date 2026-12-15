@@ -204,7 +204,7 @@ void TileDataSource::precomputeSharedPieces(const std::function<bool(TileCoordin
 				for (TileCoordinate y = y0; y <= y1; y++)
 					if (present(x, y) && boost::geometry::intersects(envelope, TileBbox(TileCoordinates(x, y), zoom, false, false).clippingBox))
 						local.push_back(Job { std::make_tuple(objectID, x, y), points, nullptr,
-							(int64_t)(x >> (zoom - CLUSTER_ZOOM)) * CLUSTER_ZOOM_WIDTH + (y >> (zoom - CLUSTER_ZOOM)) });
+							z6Rank(x >> (zoom - CLUSTER_ZOOM), y >> (zoom - CLUSTER_ZOOM)) });
 		}
 		std::lock_guard<std::mutex> lock(jobsMutex);
 		jobs.insert(jobs.end(), local.begin(), local.end());

@@ -172,7 +172,8 @@ test: \
 	test_sorted_node_store \
 	test_sorted_way_store \
 	test_osm_store \
-	test_tile_coordinates_set
+	test_tile_coordinates_set \
+	test_tile_order
 
 test_append_vector: \
 	src/mmap_allocator.o \
@@ -304,6 +305,10 @@ test_tile_coordinates_set: \
 	src/tile_coordinates_set.o \
 	test/tile_coordinates_set.test.o
 	$(CXX) $(CXXFLAGS) -o test.tile_coordinates_set $^ $(INC) $(LIB) $(LDFLAGS) && ./test.tile_coordinates_set
+
+test_tile_order: \
+	test/tile_order.test.o
+	$(CXX) $(CXXFLAGS) -o test.tile_order $^ $(INC) $(LIB) $(LDFLAGS) && ./test.tile_order
 
 test_pbf_reader: \
 	src/helpers.o \

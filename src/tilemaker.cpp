@@ -104,40 +104,29 @@ struct ListedTile {
 
 
 // The order of the tile list as a 64-bit key, so that it can be sorted as plain numbers. z0..5
-// first, breadth-first: (zoom, x, y). Then depth-first from z6: the z6 x and y, then at each
-// further zoom the x and y of the tiles' ancestors - with equal ancestors those differ only in the
-// new bit, so each zoom adds the digit (x bit, y bit). A tile whose ancestors all equal the other's
-// comes first (smaller zoom): its missing digits are 0, and the zoom is the last field. Needs
-// 2 * (maxZoom - 6) + 12 + 5 + 1 bits (up to z29).
+// first, zoom by zoom. Then depth-first from z6, one z6 tile after another. Within a zoom, tiles
+// go by their position on the Hilbert curve (hilbertIndex), the order of PMTiles tile IDs, so each
+// zoom's tiles are written in tile ID order (which a clustered .pmtiles needs). A child's position
+// is its parent's times 4 plus 0..3, so the position shifted up to maxZoom (missing digits 0)
+// sorts depth-first; a tile whose position equals the other's comes first (smaller zoom), as the
+// zoom is the last field. Needs 2 * maxZoom + 5 + 1 bits (up to z29).
 static inline uint64_t tileOrderKey(unsigned zoom, TileCoordinate x, TileCoordinate y, unsigned maxZoom) {
+	const uint64_t d = hilbertIndex(zoom, x, y);
 	if (zoom < CLUSTER_ZOOM)
-		return (uint64_t(zoom) << 40) | (uint64_t(x) << 20) | uint64_t(y);
-	const unsigned levels = maxZoom - CLUSTER_ZOOM;	// digits after z6
-	uint64_t key = (uint64_t(x >> (zoom - CLUSTER_ZOOM)) << 6) | uint64_t(y >> (zoom - CLUSTER_ZOOM));
-	for (unsigned z = CLUSTER_ZOOM + 1; z <= maxZoom; z++) {
-		unsigned digit = 0;
-		if (z <= zoom) digit = (((x >> (zoom - z)) & 1) << 1) | ((y >> (zoom - z)) & 1);
-		key = (key << 2) | digit;
-	}
-	(void)levels;
-	return (uint64_t(1) << 63) | (key << 5) | zoom;
+		return (uint64_t(zoom) << 40) | d;
+	return (uint64_t(1) << 63) | ((d << (2 * (maxZoom - zoom))) << 5) | zoom;
 }
 
 static inline ListedTile tileFromOrderKey(uint64_t key, unsigned maxZoom) {
+	uint32_t x, y;
 	if (!(key >> 63)) {
 		const unsigned zoom = (key >> 40) & 0xff;
-		return ListedTile(zoom, TileCoordinates((key >> 20) & 0xfffff, key & 0xfffff));
+		hilbertCoords(zoom, key & ((uint64_t(1) << 40) - 1), x, y);
+		return ListedTile(zoom, TileCoordinates(x, y));
 	}
 	const unsigned zoom = key & 31;
-	uint64_t digits = (key >> 5) & ~(uint64_t(1) << 58);
-	TileCoordinate x = 0, y = 0;
-	for (unsigned z = maxZoom; z > CLUSTER_ZOOM; z--) {
-		const unsigned digit = digits & 3;
-		digits >>= 2;
-		if (z <= zoom) { x |= TileCoordinate(digit >> 1) << (zoom - z); y |= TileCoordinate(digit & 1) << (zoom - z); }
-	}
-	x |= TileCoordinate((digits >> 6) & 63) << (zoom - CLUSTER_ZOOM);
-	y |= TileCoordinate(digits & 63) << (zoom - CLUSTER_ZOOM);
+	const uint64_t d = ((key >> 5) & ~(uint64_t(1) << 58)) >> (2 * (maxZoom - zoom));
+	hilbertCoords(zoom, d, x, y);
 	return ListedTile(zoom, TileCoordinates(x, y));
 }
 
@@ -618,6 +607,7 @@ int main(const int argc, const char* argv[]) {
 		sharedData.mbtiles.openForWriting(sharedData.outputFile);
 		sharedData.writeMBTilesProjectData();
 	} else if (sharedData.outputMode == OptionsParser::OutputMode::PMTiles) {
+		sharedData.pmtiles.clustered = options.cluster;
 		sharedData.pmtiles.open(sharedData.outputFile);
 		sharedData.pmtiles.compressionLevel = config.compressionLevel;
 		if (config.tileFormat == TileFormat::MLT) sharedData.pmtiles.tileType = TILETYPE_MLT;
@@ -877,18 +867,22 @@ int main(const int argc, const char* argv[]) {
 	// The pieces are computed ahead of the hand-out while those alive take less than this: all
 	// computed at the start, the planet's took about 5 GB, more than the tile phase's other memory.
 	const uint64_t pieceBudget = std::max<uint64_t>(256ull << 20, availableMemoryBytes() / 32);
+	// A z6 tile is numbered by its rank in the order the tiles are written (z6Rank), so that a
+	// z6 tile the hand-out has moved past has a lower number
 	auto z6Of = [&](std::size_t i) -> int64_t {
 		const unsigned z = tileCoordinates[i].zoom();
 		if (z < CLUSTER_ZOOM) return -1;
 		const TileCoordinates c = tileCoordinates[i].coords();
-		return (int64_t)(c.x >> (z - CLUSTER_ZOOM)) * CLUSTER_ZOOM_WIDTH + (c.y >> (z - CLUSTER_ZOOM));
+		return z6Rank(c.x >> (z - CLUSTER_ZOOM), c.y >> (z - CLUSTER_ZOOM));
 	};
 	// The pieces are freed by the threads that computed them, mostly into the middle of their malloc
 	// arenas, where glibc keeps the pages (the planet's pieces took several GB at the start of the
 	// tile phase): once enough is freed, give it back, outside batchMutex
 	std::atomic<uint64_t> releasedPieceBytes(0);
 	auto releaseZ6 = [&](int64_t b) {
-		for (auto source : sources) releasedPieceBytes += source->releaseSharedPieces(b / CLUSTER_ZOOM_WIDTH, b % CLUSTER_ZOOM_WIDTH);
+		uint32_t z6x, z6y;
+		z6AtRank(b, z6x, z6y);
+		for (auto source : sources) releasedPieceBytes += source->releaseSharedPieces(z6x, z6y);
 	};
 	auto trimReleased = [&]() {
 #ifdef __GLIBC__

@@ -530,7 +530,7 @@ public:
 	static constexpr unsigned SHARED_PIECE_ZOOM = 8;
 	// present(x, y): whether any tile below SHARED_PIECE_ZOOM tile x/y will be written
 	void precomputeSharedPieces(const std::function<bool(TileCoordinate, TileCoordinate)> &present, unsigned threadNum);
-	// Compute pieces in the order of their z6 tiles (x * 64 + y, the order the tiles are written in):
+	// Compute pieces in the order of their z6 tiles (z6Rank, the order the tiles are written in):
 	// those of z6 tiles up to handedOutZ6, and those after it while the pieces alive take less than
 	// budgetBytes. The tile threads call this after taking a group.
 	void computeSharedPieces(int64_t handedOutZ6, uint64_t budgetBytes);
