@@ -24,6 +24,14 @@ You can output to an .mbtiles or .pmtiles file. mbtiles is widely supported and 
 a newer format optimised for serving over the cloud. You can also write tiles directly to the 
 filesystem by specifying a directory path for `--output`.
 
+With `--cluster`, a .pmtiles file is written as a clustered archive: its tile data is in tile ID
+order, as `pmtiles cluster` would arrange it, so there's no need to run that afterwards. Its
+directories are smaller, and readers fetch fewer and smaller parts of them. While the tiles are
+written, each zoom's data goes to a temporary file next to the output (`<output>.z<zoom>.tmp`);
+at the end they're copied into the output. On Linux the copied parts of the temporary files are
+given back as the copy goes, so the disk holds the tile data about once; elsewhere it needs the size
+of the output once more until the copy is done.
+
 This is all you need to know, but if you want to reduce memory requirements, read on.
 
 ## Using on-disk storage

@@ -28,7 +28,8 @@ po::options_description getParser(OptionsParser::Options& options) {
 		("quiet",  po::bool_switch(&options.quiet),                                      "quiet, suppress standard output")
 		("verbose",po::bool_switch(&options.verbose),                                   "verbose error output")
 		("skip-integrity",po::bool_switch(&options.osm.skipIntegrity),                       "don't enforce way/node integrity")
-		("log-tile-timings", po::bool_switch(&options.logTileTimings), "log how long each tile takes");
+		("log-tile-timings", po::bool_switch(&options.logTileTimings), "log how long each tile takes")
+		("cluster", po::bool_switch(&options.cluster), "write a clustered .pmtiles archive (tile data in tile ID order)");
 	po::options_description performance("Performance options");
 	performance.add_options()
 		("store",  po::value< string >(&options.osm.storeFile),  "temporary storage for node/ways/relations data")

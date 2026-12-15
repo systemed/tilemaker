@@ -38,6 +38,7 @@ struct TileOffset {
 // can reuse the earlier copy, and are only compressed if they're written
 struct PendingTile {
 	uint64_t tileId;
+	uint8_t zoom;
 	bool isTiny;
 	std::string data;	// after writeTile: the bytes flushTile appends to the file (empty if a repeat)
 };
@@ -52,6 +53,10 @@ public:
 	bool isSparse = true;
 	uint8_t tileType = pmtiles::TILETYPE_MVT;
 	int compressionLevel = 6;	// for tiles; the directories and metadata use the default
+	// Write a clustered archive, with the tile data in tile ID order (set before open). Each zoom's
+	// tiles come in tile ID order (see tileOrderKey in tilemaker.cpp), but the zooms are interleaved:
+	// each zoom's data goes to a temporary file of its own, and close() puts them together.
+	bool clustered = false;
 
 	void open(std::string &filename);
 	void saveTile(int zoom, int x, int y, std::string &data);
@@ -82,6 +87,21 @@ private:
 	std::vector<std::unique_ptr<TileOffset[]>> denseIndex;
 	uint64_t denseSize = 0;
 	std::unordered_map<std::string, TileOffset> tinyCache;
+	// Clustered: each zoom's tile data, in a temporary file next to the output. Until close(), the
+	// offsets in the index are within the zoom's data, and a repeat only refers to a copy of its own
+	// zoom (a copy in a higher zoom would come later in the file).
+	struct ZoomData {
+		std::string filename;
+		std::ofstream stream;
+		std::vector<char> buffer;
+		uint64_t end = 0;	// bytes written so far
+		std::unordered_map<std::string, TileOffset> tinyCache;
+	};
+	std::vector<std::unique_ptr<ZoomData>> zoomData;	// by zoom, made when its first tile is written
+	std::vector<uint64_t> zoomBase;	// close(): where each zoom's data starts within the tile data
+	ZoomData &dataOfZoom(unsigned zoom);
+	TileOffset inFile(uint64_t tileId, TileOffset offset) const;	// close(): the offset within the tile data
+	void joinZoomData();	// close(): copies the zooms' data into the file, in zoom order
 
 	void writeTile(PendingTile &tile);	// with batches.writeMutex() held: places the tile
 	void flushTile(PendingTile &tile);	// in the same order, by one thread at a time: writes its bytes

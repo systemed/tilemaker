@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <stdexcept>
@@ -172,7 +173,122 @@ PMTiles::PMTiles() :
 	        [this](PendingTile &tile) { flushTile(tile); }) { }
 // The flush thread writes through direct and outputStream, which are destroyed before batches:
 // end it first (after a failed tile or write, main returns without close())
-PMTiles::~PMTiles() { batches.finishFlushThread(); }
+PMTiles::~PMTiles() {
+	batches.finishFlushThread();
+	// clustered, without close(): the zooms' temporary files
+	for (auto &z : zoomData)
+		if (z) { z->stream.close(); std::remove(z->filename.c_str()); }
+}
+
+PMTiles::ZoomData &PMTiles::dataOfZoom(unsigned zoom) {
+	std::unique_ptr<ZoomData> &z = zoomData.at(zoom);
+	if (!z) {
+		z.reset(new ZoomData());
+		z->filename = filename + ".z" + std::to_string(zoom) + ".tmp";
+		z->buffer.resize(4 << 20);
+		z->stream.rdbuf()->pubsetbuf(z->buffer.data(), z->buffer.size());
+		z->stream.open(z->filename, std::ios::out | std::ios::trunc | std::ios::binary);
+		if (!z->stream) throw std::runtime_error("PMTiles: couldn't create " + z->filename);
+	}
+	return *z;
+}
+
+// Clustered, the offsets in the index are within the tile's zoom (see ZoomData). Tile IDs of zoom z
+// start at (4^z - 1) / 3, so the zoom of an ID is that of the highest power of 4 up to 3 * ID + 1.
+TileOffset PMTiles::inFile(uint64_t tileId, TileOffset offset) const {
+	if (!clustered) return offset;
+	const uint64_t v = 3 * tileId + 1;
+	unsigned zoom = 0;
+	while (zoom < 31 && (uint64_t(1) << (2 * (zoom + 1))) <= v) zoom++;
+	return TileOffset(offset.offset + zoomBase[zoom], offset.length);
+}
+
+// Puts the zooms' data into the file, one zoom after the other from HEADER_ROOT on, and leaves the
+// stream after it. On Linux each zoom is copied by the kernel (copy_file_range) on a thread of its
+// own, and the copied part of the temporary file is given back as it goes (so the disk holds the
+// data about once, not twice); elsewhere through the stream.
+void PMTiles::joinZoomData() {
+	for (auto &z : zoomData) {
+		if (!z) continue;
+		z->stream.close();
+		if (z->stream.fail()) throw std::runtime_error("PMTiles: writing " + z->filename + " failed");
+	}
+	outputStream.flush();
+	const uint64_t total = zoomBase.back();
+	bool copied = false;
+#ifdef __linux__
+	const int out = ::open(filename.c_str(), O_WRONLY | O_CLOEXEC);
+	if (out >= 0) {
+		std::atomic<int> error(0);
+		std::vector<std::thread> threads;
+		for (size_t zoom = 0; zoom < zoomData.size(); zoom++) {
+			if (!zoomData[zoom] || zoomData[zoom]->end == 0) continue;
+			threads.emplace_back([&, zoom]() {
+				ZoomData &z = *zoomData[zoom];
+				const int in = ::open(z.filename.c_str(), O_RDWR | O_CLOEXEC);
+				if (in < 0) { error = errno; return; }
+				loff_t inOffset = 0, outOffset = HEADER_ROOT + zoomBase[zoom];
+				const uint64_t step = 1ull << 30;
+				bool kernelCopy = true;
+				std::vector<char> buffer;
+				while (uint64_t(inOffset) < z.end && error == 0) {
+					const uint64_t from = inOffset, length = std::min<uint64_t>(step, z.end - from);
+					uint64_t done = 0;
+					while (done < length && error == 0) {
+						ssize_t n = -1;
+						if (kernelCopy) {
+							n = copy_file_range(in, &inOffset, out, &outOffset, length - done, 0);
+							if (n < 0 && errno != EINTR) { kernelCopy = false; continue; }	// e.g. too old a kernel: by hand
+						} else {
+							if (buffer.empty()) buffer.resize(8 << 20);
+							n = pread(in, buffer.data(), std::min<uint64_t>(buffer.size(), length - done), inOffset);
+							if (n > 0) {
+								ssize_t written = 0;
+								while (written < n) {
+									const ssize_t w = pwrite(out, buffer.data() + written, n - written, outOffset + written);
+									if (w < 0) { if (errno != EINTR) { error = errno; break; } }
+									else written += w;
+								}
+								inOffset += n; outOffset += n;
+							}
+						}
+						if (n == 0) { error = EIO; break; }	// shorter than written
+						if (n > 0) done += n;
+						else if (!kernelCopy && errno != EINTR) { error = errno; break; }
+					}
+					// that part of the temporary file isn't needed any more (where holes can't be punched, it
+					// goes with the file)
+					fallocate(in, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, from, length);
+				}
+				::close(in);
+			});
+		}
+		for (auto &t : threads) t.join();
+		if (::close(out) != 0 && error == 0) error = errno;
+		if (error != 0) throw std::runtime_error(std::string("PMTiles: copying the tile data into the file failed: ") + std::strerror(error));
+		copied = true;
+	}
+#endif
+	if (!copied) {
+		std::vector<char> buffer(8 << 20);
+		outputStream.seekp(HEADER_ROOT);
+		for (auto &z : zoomData) {
+			if (!z || z->end == 0) continue;
+			std::ifstream in(z->filename, std::ios::in | std::ios::binary);
+			uint64_t left = z->end;
+			while (left > 0 && in) {
+				in.read(buffer.data(), std::min<uint64_t>(buffer.size(), left));
+				outputStream.write(buffer.data(), in.gcount());
+				left -= in.gcount();
+			}
+			if (left > 0) throw std::runtime_error("PMTiles: reading " + z->filename + " failed");
+		}
+	}
+	for (auto &z : zoomData)
+		if (z) std::remove(z->filename.c_str());
+	zoomData.clear();
+	outputStream.seekp(HEADER_ROOT + total);
+}
 
 void PMTiles::open(std::string &filename) {
 	std::cout << "Creating pmtiles at " << filename << std::endl;
@@ -185,8 +301,12 @@ void PMTiles::open(std::string &filename) {
 	outputStream.write(header, HEADER_ROOT);
 	// the tile data follows, past the page cache if possible (the stream's header must be out first)
 	outputStream.flush();
-	direct.reset(new DirectWriter());
-	if (!direct->open(filename, HEADER_ROOT)) direct.reset();
+	if (clustered) {
+		zoomData.resize(32);	// never resized again: the flush thread reads it alongside
+	} else {
+		direct.reset(new DirectWriter());
+		if (!direct->open(filename, HEADER_ROOT)) direct.reset();
+	}
 	// The tile data is copied out by a thread of its own: at the end of the tile phase, when the
 	// last batches are written, it goes on while close() makes the directories
 	batches.startFlushThread();
@@ -209,7 +329,13 @@ void PMTiles::close(std::string &metadata) {
 			outputStream.seekp(rest.second);
 			outputStream.write(rest.first.data(), rest.first.size());
 		}
+		if (clustered) joinZoomData();
 	};
+	// Clustered: where each zoom's data will start (the tiles are all placed, so their sizes are known)
+	if (clustered) {
+		zoomBase.assign(zoomData.size() + 1, 0);
+		for (size_t z = 0; z < zoomData.size(); z++) zoomBase[z + 1] = zoomBase[z] + (zoomData[z] ? zoomData[z]->end : 0);
+	}
 	// Big buffers that aren't needed any more are kept until the PMTiles object goes, rather than
 	// freed one allocation at a time on the way (~0.2 s on a planet). Exiting, tilemaker releases its
 	// memory on all threads anyway.
@@ -241,7 +367,7 @@ void PMTiles::close(std::string &metadata) {
 		}
 	};
 	if (isSparse) {
-		for (auto it : sparseIndex) append(it.first, it.second);
+		for (auto it : sparseIndex) append(it.first, inFile(it.first, it.second));
 	} else {
 		// The root part as before; the rest (up to ~360M ids on a planet, one pass took 3 s) in
 		// chunks on all threads, each run-length encoded on its own. The chunks' entries then go
@@ -251,7 +377,7 @@ void PMTiles::close(std::string &metadata) {
 		const size_t rootEnd = std::min<size_t>(denseSize, FIRST_LEAF_TILE);
 		for (size_t tileId=0; tileId<rootEnd; tileId++) {
 			const TileOffset *block = denseIndex[tileId >> DENSE_BLOCK_BITS].get();
-			if (block && block[tileId & (blockSize - 1)].length != 0xffffff) append(tileId, block[tileId & (blockSize - 1)]);
+			if (block && block[tileId & (blockSize - 1)].length != 0xffffff) append(tileId, inFile(tileId, block[tileId & (blockSize - 1)]));
 		}
 		const size_t n = denseSize > rootEnd ? denseSize - rootEnd : 0;
 		const size_t numChunks = n == 0 ? 0 : std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency()) * 4);
@@ -267,8 +393,8 @@ void PMTiles::close(std::string &metadata) {
 						tileId |= blockSize - 1;
 						continue;
 					}
-					const TileOffset &o = block[tileId & (blockSize - 1)];
-					if (o.length == 0xffffff) continue;
+					if (block[tileId & (blockSize - 1)].length == 0xffffff) continue;
+					const TileOffset o = inFile(tileId, block[tileId & (blockSize - 1)]);
 					if (!entries.empty() && entries.back().offset == o.offset &&
 					    entries.back().tile_id == tileId - entries.back().run_length)
 						entries.back().run_length++;
@@ -519,7 +645,7 @@ void PMTiles::close(std::string &metadata) {
 	header.addressed_tiles_count = numTilesAddressed;
 	header.tile_entries_count = numTileEntries;
 	header.tile_contents_count = numTilesWritten;
-	header.clustered = false;
+	header.clustered = clustered;
 	header.internal_compression = pmtiles::COMPRESSION_GZIP;
 	header.tile_compression = pmtiles::COMPRESSION_GZIP;
 	header.tile_type = tileType;
@@ -555,6 +681,7 @@ void PMTiles::appendWithRLE(std::vector<pmtiles::entryv3> &entries, pmtiles::ent
 void PMTiles::saveTile(int zoom, int x, int y, std::string &data) {
 	PendingTile tile;
 	tile.tileId = pmtiles::zxy_to_tileid(zoom,x,y);
+	tile.zoom = zoom;
 	tile.isTiny = data.size()<TINY_LENGTH;
 	tile.data = tile.isTiny ? data : compress_string(data, compressionLevel, true);
 	if (batches.inBatch()) {
@@ -569,6 +696,7 @@ void PMTiles::saveTile(int zoom, int x, int y, std::string &data) {
 void PMTiles::flushTile(PendingTile &tile) {
 	if (!tile.data.empty()) {
 		if (direct) direct->append(tile.data.data(), tile.data.size());
+		else if (clustered) zoomData[tile.zoom]->stream.write(tile.data.c_str(), tile.data.size());	// made by writeTile
 		else outputStream.write(tile.data.c_str(), tile.data.size());
 	}
 	tile.data = std::string();
@@ -578,19 +706,23 @@ void PMTiles::flushTile(PendingTile &tile) {
 // - if the tile is tiny and has already been written, reuse that instead
 void PMTiles::writeTile(PendingTile &tile) {
 	TileOffset offset;
-	auto cached = tile.isTiny ? tinyCache.find(tile.data) : tinyCache.end();
-	if (cached != tinyCache.end()) {
+	// clustered: within the tile's zoom (see ZoomData)
+	ZoomData *zoom = clustered ? &dataOfZoom(tile.zoom) : nullptr;
+	std::unordered_map<std::string, TileOffset> &cache = zoom ? zoom->tinyCache : tinyCache;
+	uint64_t &dataEnd = zoom ? zoom->end : tileDataEnd;
+	auto cached = tile.isTiny ? cache.find(tile.data) : cache.end();
+	if (cached != cache.end()) {
 		offset = cached->second;
 		tile.data = std::string();	// already in the file
 	} else {
 		std::string compressed = tile.isTiny ? compress_string(tile.data, compressionLevel, true) : std::move(tile.data);
-		offset = TileOffset(tileDataEnd, compressed.size());
-		tileDataEnd += compressed.size();
+		offset = TileOffset(dataEnd, compressed.size());
+		dataEnd += compressed.size();
 		numTilesWritten++;
 		// add to cache if tiny
 		if (tile.isTiny) {
-			if (tinyCache.size()>TINY_MAX_SIZE) tinyCache.clear();
-			tinyCache.insert({ tile.data, offset });
+			if (cache.size()>TINY_MAX_SIZE) cache.clear();
+			cache.insert({ tile.data, offset });
 		}
 		tile.data = std::move(compressed);	// flushTile writes it
 	}
