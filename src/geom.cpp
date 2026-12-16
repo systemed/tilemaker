@@ -1572,7 +1572,8 @@ bool repair_multi_polygon(MultiPolygon &mp, bool knownInvalid, bool *wholeValid,
 		// that was not simplified. Applying it to simplified geometry would be
 		// wrong: it rejects legitimate repairs there and measurably made things
 		// worse (5 -> 20 invalid features in one tile).
-		const double origArea = std::abs(geom::area(p));
+		// (Holes outside the outer ring would count as area: it can't be more than the outer ring's.)
+		const double origArea = std::min(std::abs(geom::area(p)), std::abs(geom::area(p.outer())));
 		const double maxArea = areaBound == AreaBound::Strict
 		                     ? 1.01 * origArea
 		                     : std::numeric_limits<double>::infinity();
