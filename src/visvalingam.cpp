@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 
 
 // Stuff to create the priority queue, or min heap.
@@ -829,17 +830,238 @@ MultiPolygon simplifyVis(const MultiPolygon &mp, double max_distance, bool &allV
 	simplifyVisInPlace(output, max_distance, allValid);
 	return output;
 }
+
+// ---------------
+// Intersection-aware reduction
+//
+// The reduction above looks at one ring at a time, so a ring can end up crossing
+// another ring of the same multipolygon. Here a point B between A and C is only
+// removed if no other remaining vertex of the multipolygon lies in the triangle
+// ABC. If the rings don't cross before, then nothing can cross AC afterwards: a
+// segment crossing it would have to end in the triangle, or to leave it across
+// AB or BC, which it would have crossed already.
+//
+// Removing points never adds a vertex, so a grid over the vertices that is built
+// once is enough to look them up.
+//
+// Not covered: rings that touch another ring's segment between its ends (there is
+// no vertex to find), and rings that cross before. simplifyVisInPlace() checks the
+// result and only uses it if it is valid.
+
+namespace {
+
+struct visVertexGrid {
+	struct Vertex {
+		double x, y;
+		bool removed;
+	};
+	std::vector<Vertex> vertices;
+	std::vector<uint32_t> start; // cell -> its first entry in items
+	std::vector<uint32_t> items; // vertex numbers, by cell
+	double minX, minY, cellSize;
+	int cols, rows;
+
+	// The vertices of every ring in order, without the closing point. Returns false
+	// if the coordinates can't be indexed.
+	bool build(const MultiPolygon &mp) {
+		vertices.clear();
+		for (const auto &p : mp) {
+			add(p.outer());
+			for (const auto &ring : p.inners()) add(ring);
+		}
+		if (vertices.empty() || vertices.size() >= std::numeric_limits<uint32_t>::max()) return false;
+
+		double maxX = vertices[0].x, maxY = vertices[0].y;
+		minX = maxX; minY = maxY;
+		for (const Vertex &v : vertices) {
+			if (!(std::abs(v.x) <= 1e100 && std::abs(v.y) <= 1e100)) return false;
+			minX = std::min(minX, v.x); maxX = std::max(maxX, v.x);
+			minY = std::min(minY, v.y); maxY = std::max(maxY, v.y);
+		}
+
+		// About two vertices per cell, and at most that many cells in one direction
+		// (for geometries that are much longer than wide)
+		const double width = maxX - minX, height = maxY - minY;
+		const double cells = std::max<double>(1, vertices.size() / 2);
+		cellSize = std::max(std::sqrt(width * height / cells), std::max(width, height) / cells);
+		if (!(cellSize > 0)) cellSize = 1;
+		cols = int(width / cellSize) + 1;
+		rows = int(height / cellSize) + 1;
+
+		// counting sort by cell
+		start.assign(size_t(cols) * rows + 1, 0);
+		for (const Vertex &v : vertices) start[cell(col(v.x), row(v.y)) + 1]++;
+		for (size_t i = 1; i < start.size(); i++) start[i] += start[i - 1];
+		items.resize(vertices.size());
+		for (size_t i = vertices.size(); i-- > 0; ) {
+			// fill each cell from its end, which leaves start[c + 1] at the cell's begin
+			const Vertex &v = vertices[i];
+			items[--start[cell(col(v.x), row(v.y)) + 1]] = i;
+		}
+		// start[c + 1] is the begin of cell c now: shift back
+		for (size_t i = 0; i + 1 < start.size(); i++) start[i] = start[i + 1];
+		start.back() = vertices.size();
+		return true;
+	}
+
+	// Is there another remaining vertex in the triangle abc, its edges included?
+	// Vertices at the same place as a or c (rings touching there) don't count, unless
+	// there are some at both: ac could then run along a segment between them.
+	bool occupied(uint32_t a, uint32_t b, uint32_t c) const {
+		const Vertex &A = vertices[a], &B = vertices[b], &C = vertices[c];
+		const double x0 = std::min({ A.x, B.x, C.x }), x1 = std::max({ A.x, B.x, C.x });
+		const double y0 = std::min({ A.y, B.y, C.y }), y1 = std::max({ A.y, B.y, C.y });
+		const int col0 = col(x0), col1 = col(x1), row1 = row(y1);
+		bool atA = false, atC = false;
+		for (int r = row(y0); r <= row1; r++) {
+			// the cells of a row are adjacent in items
+			const uint32_t end = start[cell(col1, r) + 1];
+			for (uint32_t e = start[cell(col0, r)]; e < end; e++) {
+				const Vertex &v = vertices[items[e]];
+				if (v.removed || v.x < x0 || v.x > x1 || v.y < y0 || v.y > y1) continue;
+				if (items[e] == a || items[e] == b || items[e] == c) continue;
+				if (v.x == A.x && v.y == A.y) { atA = true; continue; }
+				if (v.x == C.x && v.y == C.y) { atC = true; continue; }
+				const double ab = side(A, B, v), bc = side(B, C, v), ca = side(C, A, v);
+				// (a flat triangle has every vertex of its box that is on its line inside)
+				if ((ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0)) return true;
+			}
+		}
+		return atA && atC;
+	}
+
+	// Don't keep huge buffers alive after an unusually large geometry.
+	void trim() {
+		if (vertices.capacity() > (1 << 16)) {
+			std::vector<Vertex>().swap(vertices);
+			std::vector<uint32_t>().swap(start);
+			std::vector<uint32_t>().swap(items);
+		}
+	}
+
+private:
+	void add(const Ring &ring) {
+		for (size_t i = 0; i + 1 < ring.size(); i++) vertices.push_back(Vertex{ring[i].x(), ring[i].y(), false});
+	}
+	int col(double x) const { return std::min(cols - 1, int((x - minX) / cellSize)); }
+	int row(double y) const { return std::min(rows - 1, int((y - minY) / cellSize)); }
+	size_t cell(int col, int row) const { return size_t(row) * cols + col; }
+	static double side(const Vertex &a, const Vertex &b, const Vertex &v) {
+		return (b.x - a.x) * (v.y - a.y) - (b.y - a.y) * (v.x - a.x);
+	}
+};
+
+thread_local visVertexGrid visGridTls;
+
+}
+
+// visvalingamReference() for a closed ring whose vertices start at `first` in the
+// grid, except that points whose triangle is occupied are kept. Such a point leaves
+// the heap, and gets another chance when one of its neighbours is removed. A ring
+// with no occupied triangle comes out as from visvalingamReference().
+static void visvalingamAware(Ring &ring, double threshold, size_t retain, visVertexGrid &grid, uint32_t first) {
+	const int n = ring.size();
+	if (n < 3 || size_t(n) <= retain) return;
+	threshold *= 2;
+	const int endItem = n - 1; // the closing point, the same vertex as item 0
+	auto vertex = [&](int item) { return first + uint32_t(item == endItem ? 0 : item); };
+
+	visScratch &s = visTls;
+	s.prepare(n);
+	std::vector<int32_t> &next = s.next;
+	std::vector<int32_t> &prev = s.prev;
+	s.Push(0, INFINITY);
+	for (int i = 1; i < endItem; i++) s.Push(i, doubleTriangleArea(ring[i - 1], ring[i], ring[i + 1]));
+	s.Push(endItem, INFINITY);
+	for (int i = 0; i < n; i++) {
+		prev[i] = i - 1;
+		next[i] = i + 1;
+	}
+	next[endItem] = -1;
+
+	size_t removed = 0;
+	while (s.h.size() > 0) {
+		const visHeapEntry current = s.Pop();
+		if (current.area > threshold) break;
+		if (n - removed <= retain) break;
+		s.heapPos[current.item] = -1;
+
+		const int32_t nextItem = next[current.item];
+		const int32_t prevItem = prev[current.item];
+		if (grid.occupied(vertex(prevItem), vertex(current.item), vertex(nextItem))) continue;
+
+		next[prevItem] = nextItem;
+		prev[nextItem] = prevItem;
+		grid.vertices[vertex(current.item)].removed = true;
+		removed++;
+
+		for (const int32_t item : { prevItem, nextItem }) {
+			if (prev[item] == -1 || next[item] == -1) continue;
+			const double area = std::max(doubleTriangleArea(ring[prev[item]], ring[item], ring[next[item]]), current.area);
+			if (s.heapPos[item] == -1) s.Push(item, area);
+			else s.Update(item, area);
+		}
+	}
+
+	if (removed > 0) {
+		size_t m = 0;
+		for (int32_t item = 0; item != -1; item = next[item]) ring[m++] = ring[item];
+		ring.resize(m);
+	}
+	s.trim();
+}
+
+// Every ring of mp, checked against all rings as they are at that point
+static void visvalingamAware(MultiPolygon &mp, double threshold, size_t retain) {
+	visVertexGrid &grid = visGridTls;
+	if (grid.build(mp)) {
+		uint32_t first = 0;
+		auto reduce = [&](Ring &ring) {
+			const uint32_t count = ring.empty() ? 0 : ring.size() - 1;
+			visvalingamAware(ring, threshold, retain, grid, first);
+			first += count;
+		};
+		for (auto &p : mp) {
+			reduce(p.outer());
+			for (auto &ring : p.inners()) reduce(ring);
+		}
+	}
+	grid.trim();
+}
+
+// Is mp valid as a whole, whichever way its rings are oriented? (Rings in tile
+// coordinates are reversed, because y points down there.)
+static bool validInAnyOrientation(const MultiPolygon &mp) {
+	if (multiPolygonDefinitelyValidOrReversed(mp) != 0) return true;
+	MultiPolygon corrected = mp;
+	geom::correct(corrected);
+	RingPointIndexScope pointIndex;
+	return geom::is_valid(corrected);
+}
+
 // The same as mp = simplifyVis(mp, max_distance, allValid), without new rings
 void simplifyVisInPlace(MultiPolygon &mp, double max_distance, bool &allValid) {
 	const double threshold = max_distance * max_distance * 4;
+	const size_t retain = 4;
+	static thread_local MultiPolygon original;
+	original = mp;
 	for (auto &p : mp) {
-		visvalingamInPlace(p.outer(), threshold, 4);
-		for (auto &ring : p.inners()) visvalingamInPlace(ring, threshold, 4);
+		visvalingamInPlace(p.outer(), threshold, retain);
+		for (auto &ring : p.inners()) visvalingamInPlace(ring, threshold, retain);
 	}
-	// Per-ring simplification can leave the multipolygon invalid. Use the
-	// area-preserving repair instead of a bare make_valid: on large/complex
-	// geometries an unconditional dissolve can collapse the polygon and drop
-	// almost all of its area (which showed up as missing lake tiles at low
+	// Per-ring simplification can leave rings that cross each other, also rings of
+	// different polygons, which the repair below can't see: it goes polygon by
+	// polygon. Few geometries need it, so only those are simplified again with the
+	// slower reduction that keeps the rings apart. Its result is only taken if it is
+	// valid as it is. If not, the rings crossed before already (rounding to tile
+	// coordinates does that), and repairing it could be worse than repairing mp.
+	if (!validInAnyOrientation(mp)) {
+		visvalingamAware(original, threshold, retain);
+		if (validInAnyOrientation(original)) std::swap(mp, original);
+	}
+	// For the rest, use the area-preserving repair instead of a bare make_valid: on
+	// large/complex geometries an unconditional dissolve can collapse the polygon
+	// and drop almost all of its area (which showed up as missing lake tiles at low
 	// zoom). repair_multi_polygon keeps the simplified geometry untouched if a
 	// repair would not preserve the covered area.
 	allValid = repair_multi_polygon(mp);
