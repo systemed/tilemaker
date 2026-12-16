@@ -1401,7 +1401,59 @@ static bool repair_one_polygon_reverse(Polygon &p, double minArea, double maxAre
 	return revValid;
 }
 
-// Steps 1) and 2) of the repair: appends the result to out and returns true on success.
+// Puts a polygon together again from its rings: each one is resolved on its own, and
+// the holes are cut out one after the other. Cutting them all at once, as the dissolve
+// does, can make Boost's difference return nothing, or next to nothing. Returns false
+// if a cut goes wrong, or if it would take too long.
+static bool repair_ring_by_ring(const Polygon &p, MultiPolygon &result)
+{
+	if (double(p.inners().size()) * geom::num_points(p) > 2E7) return false;
+	auto resolve = [](const Ring &ring) {
+		Polygon single;
+		single.outer() = ring;
+		geom::correct(single);
+		MultiPolygon resolved;
+		geometry::correct(single, resolved, 1E-12);
+		return resolved;
+	};
+	result = resolve(p.outer());
+	double area = geom::area(result);
+	for (const Ring &ring : p.inners()) {
+		if (ring.size() < 4) continue;
+		const MultiPolygon hole = resolve(ring);
+		if (hole.empty()) continue;
+		MultiPolygon rest;
+		geom::difference(result, hole, rest);
+		// No more than the hole may be gone
+		const double restArea = geom::area(rest), tolerance = 1E-9 * area;
+		if (restArea < area - geom::area(hole) - tolerance || restArea > area + tolerance) return false;
+		result = std::move(rest);
+		area = restArea;
+	}
+	return !result.empty();
+}
+
+// Does a repaired polygon cover holes that p has? Small ones (together less than 1/10000
+// of the polygon) don't count.
+static bool fills_holes(const Polygon &p, const MultiPolygon &repaired)
+{
+	Polygon outer;
+	outer.outer() = p.outer();
+	geom::correct(outer);
+	double filled = 0;
+	for (const Ring &ring : p.inners()) {
+		if (ring.size() < 4) continue;
+		Polygon hole;
+		hole.outer() = ring;
+		geom::correct(hole);
+		Point inside;
+		geom::point_on_surface(hole, inside);
+		if (geom::within(inside, hole) && geom::within(inside, outer) && geom::within(inside, repaired)) filled += geom::area(hole);
+	}
+	return filled > 1E-4 * std::abs(geom::area(p));
+}
+
+// Steps 1) to 3) of the repair: appends the result to out and returns true on success.
 static bool repair_one_polygon_rest(const Polygon &p, double minArea, double maxArea, MultiPolygon &out)
 {
 	auto acceptable = [&](const MultiPolygon &candidate) {
@@ -1419,10 +1471,24 @@ static bool repair_one_polygon_rest(const Polygon &p, double minArea, double max
 			return true;
 		}
 	} catch (const std::exception &) {
-		// fall through to the buffer attempt
+		// fall through to the next attempt
 	}
 
-	// 2) Zero-width buffer as a last resort.
+	// 2) The same with the holes cut out one by one.
+	if (!p.inners().empty()) {
+		try {
+			MultiPolygon fixed;
+			if (repair_ring_by_ring(p, fixed) && acceptable(fixed)) {
+				for (auto &fp : fixed) out.push_back(std::move(fp));
+				return true;
+			}
+		} catch (const std::exception &) {
+			// fall through to the buffer attempt
+		}
+	}
+
+	// 3) Zero-width buffer as a last resort. It can lose holes that touch or cross another
+	// ring, which would cover an island: rather keep the polygon as it is then.
 	try {
 		MultiPolygon buffered;
 		geom::strategy::buffer::distance_symmetric<double> distanceStrategy(0.0);
@@ -1431,9 +1497,13 @@ static bool repair_one_polygon_rest(const Polygon &p, double minArea, double max
 		geom::strategy::buffer::end_flat endStrategy;
 		geom::strategy::buffer::point_square pointStrategy;
 
-		geom::buffer(p, buffered, distanceStrategy, sideStrategy, joinStrategy, endStrategy, pointStrategy);
+		// The buffer relies on the orientation of the rings: if they are reversed, as they
+		// are in tile coordinates, it fills every hole.
+		Polygon oriented = p;
+		geom::correct(oriented);
+		geom::buffer(oriented, buffered, distanceStrategy, sideStrategy, joinStrategy, endStrategy, pointStrategy);
 		geom::correct(buffered);
-		if (acceptable(buffered)) {
+		if (acceptable(buffered) && !fills_holes(p, buffered)) {
 			for (auto &bp : buffered) out.push_back(std::move(bp));
 			return true;
 		}
