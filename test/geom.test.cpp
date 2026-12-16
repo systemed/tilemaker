@@ -317,20 +317,24 @@ MU_TEST(test_repair_keeps_holes) {
 	mu_check(std::abs(geom::area(river) - 2454.9) < 1 && std::abs(holeArea(river) - 2126.9) < 1);
 }
 
-MU_TEST(test_repair_rather_keeps_invalid) {
-	// The outer ring is a sliver next to its holes. No repair keeps enough of the area, and
-	// the buffer would cover the holes: leave the polygon as it is
+MU_TEST(test_repair_never_covers_holes) {
+	// The outer ring is a sliver next to its holes, which a zero-width buffer would cover.
+	// It depends on the Boost version if another repair works. If not, the polygon is kept
 	const MultiPolygon mp = fromTileWkt("MULTIPOLYGON(((2075 3273,2075 3327,2073 3323,2075 3273),(2070 3305,2073 3324,2075 3321,2070 3305),"
 		"(2029 3372,2026 3375,2030 3383,2029 3372),(2033 3366,2028 3396,2037 3375,2033 3366),(2025 3395,2026 3391,2017 3390,2025 3395),"
 		"(2035 3367,2038 3371,2043 3361,2035 3367),(2038 3361,2049 3352,2045 3352,2038 3361),(2057 3347,2062 3342,2065 3338,2057 3347)))");
 	MultiPolygon repaired = mp;
-	mu_check(!repair_multi_polygon(repaired));
-	mu_check(repaired.size() == 1 && geom::num_points(repaired) == geom::num_points(mp));
+	if (repair_multi_polygon(repaired)) {
+		mu_check(geom::is_valid(repaired));
+		mu_check(geom::area(repaired) <= std::abs(geom::area(mp[0].outer())));
+	} else {
+		mu_check(repaired.size() == 1 && geom::num_points(repaired) == geom::num_points(mp));
+	}
 }
 
 MU_TEST_SUITE(test_suite_geom) {
 	MU_RUN_TEST(test_repair_keeps_holes);
-	MU_RUN_TEST(test_repair_rather_keeps_invalid);
+	MU_RUN_TEST(test_repair_never_covers_holes);
 	MU_RUN_TEST(test_ring_point_index_scope);
 	MU_RUN_TEST(test_rect_clip_concave);
 	MU_RUN_TEST(test_rect_clip_holes);

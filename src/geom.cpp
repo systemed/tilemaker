@@ -4,6 +4,7 @@
 #include <boost/geometry/geometries/segment.hpp>
 #include <boost/geometry/index/rtree.hpp>
 #include <boost/geometry/algorithms/buffer.hpp>
+#include <boost/geometry/algorithms/point_on_surface.hpp>
 #include <boost/geometry/strategies/buffer.hpp>
 
 #include "geometry/correct.hpp"
@@ -1433,13 +1434,10 @@ static bool repair_ring_by_ring(const Polygon &p, MultiPolygon &result)
 	return !result.empty();
 }
 
-// Does a repaired polygon cover holes that p has? Small ones (together less than 1/10000
-// of the polygon) don't count.
+// Does a repaired polygon cover holes that p has, also holes outside its outer ring? Small
+// ones (together less than 1/10000 of the polygon) don't count.
 static bool fills_holes(const Polygon &p, const MultiPolygon &repaired)
 {
-	Polygon outer;
-	outer.outer() = p.outer();
-	geom::correct(outer);
 	double filled = 0;
 	for (const Ring &ring : p.inners()) {
 		if (ring.size() < 4) continue;
@@ -1448,7 +1446,7 @@ static bool fills_holes(const Polygon &p, const MultiPolygon &repaired)
 		geom::correct(hole);
 		Point inside;
 		geom::point_on_surface(hole, inside);
-		if (geom::within(inside, hole) && geom::within(inside, outer) && geom::within(inside, repaired)) filled += geom::area(hole);
+		if (geom::within(inside, hole) && geom::within(inside, repaired)) filled += geom::area(hole);
 	}
 	return filled > 1E-4 * std::abs(geom::area(p));
 }
