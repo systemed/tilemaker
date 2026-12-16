@@ -252,6 +252,14 @@ void writeMultiPolygon(
 		}
 	}
 
+	// The writer truncates to integers. Round before that, where the result can be checked.
+	// (Without simplification or repair, the coordinates are integers already.)
+	if (mayRepair) {
+		round_to_grid(current);
+		if (geom::is_empty(current))
+			return;
+	}
+
 	writePolygonFeature<Backend>(vtLayer, sharedData.config.includeID, oo, current, attributeStore, zoom, attrMemo);
 }
 
