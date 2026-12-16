@@ -95,6 +95,13 @@ void make_valid(MultiPolygon &mp);
 enum class AreaBound { Lenient, Strict };
 bool repair_multi_polygon(MultiPolygon &mp, bool knownInvalid = false, bool *wholeValid = nullptr, AreaBound areaBound = AreaBound::Lenient);
 
+// Rounds a multipolygon in tile coordinates to integers, as it is written to the tile,
+// and keeps it valid there. A repair splits rings where they cross, mostly between grid
+// points, and moving those points to the grid afterwards can make the rings cross again.
+// Returns false and leaves mp as it is if no valid result was found. Integer coordinates
+// are left alone (true).
+bool round_to_grid(MultiPolygon &mp);
+
 void union_many(std::vector<MultiPolygon> &mps);
 
 Point intersect_edge(Point const &a, Point const &b, char edge, Box const &bbox);

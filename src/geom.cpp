@@ -1526,6 +1526,75 @@ bool repair_multi_polygon(MultiPolygon &mp, bool knownInvalid, bool *wholeValid,
 }
 
 // ---------------
+// Rounding to tile coordinates
+
+static bool onGrid(const MultiPolygon &mp) {
+	auto ringOnGrid = [](const Ring &ring) {
+		for (const Point &p : ring)
+			if (p.x() != std::floor(p.x()) || p.y() != std::floor(p.y())) return false;
+		return true;
+	};
+	for (const auto &p : mp) {
+		if (!ringOnGrid(p.outer())) return false;
+		for (const auto &ring : p.inners())
+			if (!ringOnGrid(ring)) return false;
+	}
+	return true;
+}
+
+// Rounds every point to the nearest grid point, and drops the rings that collapse (the
+// writer does that too)
+static void roundPoints(MultiPolygon &mp) {
+	// false if nothing is left of the ring
+	auto roundRing = [](Ring &ring) {
+		std::size_t n = 0;
+		for (const Point &p : ring) {
+			const Point q(std::floor(p.x() + 0.5), std::floor(p.y() + 0.5));
+			if (n == 0 || q.x() != ring[n - 1].x() || q.y() != ring[n - 1].y()) ring[n++] = q;
+		}
+		ring.resize(n);
+		return n > 3 && geom::area(ring) != 0;
+	};
+	for (auto &p : mp) {
+		if (!roundRing(p.outer())) { p.outer().clear(); continue; }
+		p.inners().erase(std::remove_if(p.inners().begin(), p.inners().end(),
+			[&](Ring &ring) { return !roundRing(ring); }), p.inners().end());
+	}
+	mp.erase(std::remove_if(mp.begin(), mp.end(), [](const Polygon &p) { return p.outer().empty(); }), mp.end());
+}
+
+bool round_to_grid(MultiPolygon &mp) {
+	if (onGrid(mp)) return true;
+
+	// Each repair can bring in new points between the grid points, so this may take more
+	// than one round. It settles quickly or not at all.
+	const int maxRounds = 4;
+	// The rings cross by a grid unit at most, so undoing that hardly changes the area. A
+	// repair that changes it by more than this has cut something off, or filled a hole (an
+	// island would be gone). In square tile units: well below a pixel. (Outer rings and
+	// holes on their own can change by more, when a hole that touches the edge opens.)
+	const double maxAreaChange = 16;
+
+	MultiPolygon rounded = mp;
+	double area = 0;
+	for (int i = 0; i < maxRounds; i++) {
+		if (i > 0) repair_multi_polygon(rounded, /*knownInvalid=*/ true);
+		roundPoints(rounded);
+		geom::remove_spikes(rounded);
+		geom::correct(rounded);
+		if (i == 0) area = geom::area(rounded);
+		else if (std::abs(geom::area(rounded) - area) > maxAreaChange) return false;
+
+		RingPointIndexScope pointIndex;
+		if (multiPolygonDefinitelyValid(rounded) || geom::is_valid(rounded)) {
+			mp = std::move(rounded);
+			return true;
+		}
+	}
+	return false;
+}
+
+// ---------------
 // Union multipolygons
 
 // Union of two multipolygons whose own polygons don't overlap (each is an input
