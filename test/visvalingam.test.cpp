@@ -1,6 +1,7 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include "external/minunit.h"
 #include "geom.h"
 #include "visvalingam.h"
@@ -109,7 +110,93 @@ MU_TEST(test_valid_result_unchanged) {
 	for (std::size_t i = 0; i < 2; i++) mu_check(samePoints(result[i].outer(), expected[i].outer()));
 }
 
+// A square whose top edge has a dent down to (500 980), and (optionally) a small
+// square in the dent, outside the big one. Removing the dent's point (doubled
+// triangle area 20,000, below the threshold of 28,800 for distance 60; the
+// corners' areas are far above it) moves the edge to y = 1000, over the small
+// square. manyPoints: the bottom edge has a point every 10 units between x = 100
+// and 900 (area 0, so they are removed), enough edges for the grid.
+static std::string dentWkt(bool square, bool manyPoints, const std::string &more = "") {
+	std::string bottom = "0 0,";
+	if (manyPoints) for (int x = 100; x <= 900; x += 10) bottom += std::to_string(x) + " 0,";
+	std::string wkt = "MULTIPOLYGON(((" + bottom + "1000 0,1000 1000,500 980,0 1000,0 0))";
+	if (square) wkt += ",((450 985,550 985,550 995,450 995,450 985))";
+	return wkt + more + ")";
+}
+
+MU_TEST(test_topo_keeps_rings_apart) {
+	for (bool manyPoints : { false, true }) {
+		MultiPolygon mp = fromWkt(dentWkt(true, manyPoints).c_str());
+		mu_check(geom::is_valid(mp) && !geom::is_valid(ringByRing(mp, 60)));
+		simplifyVisTopo(mp, 60);
+		mu_check(geom::is_valid(mp));
+		// the dent stays; the points along the bottom edge go
+		mu_check(countPoint(mp, 500, 980) == 1);
+		mu_check(mp.size() == 2 && mp[0].outer().size() == 6);
+	}
+}
+
+MU_TEST(test_topo_as_ring_by_ring) {
+	// Nothing in the way: the same as each ring on its own
+	for (bool manyPoints : { false, true }) {
+		MultiPolygon mp = fromWkt(dentWkt(false, manyPoints).c_str());
+		const MultiPolygon expected = ringByRing(mp, 60);
+		simplifyVisTopo(mp, 60);
+		mu_check(countPoint(mp, 500, 980) == 0 && geom::is_valid(mp));
+		mu_check(samePoints(mp[0].outer(), expected[0].outer()));
+	}
+}
+
+MU_TEST(test_topo_holes) {
+	// Both shapes as holes of one polygon: removing the dent's point would make
+	// the holes overlap
+	MultiPolygon mp = fromWkt(
+		"MULTIPOLYGON(((-100 -100,1100 -100,1100 300,-100 300,-100 -100),"
+		"(0 0,0 100,500 80,1000 100,1000 0,0 0),"
+		"(450 85,550 85,550 95,450 95,450 85)))");
+	mu_check(geom::is_valid(mp) && !geom::is_valid(ringByRing(mp, 60)));
+	simplifyVisTopo(mp, 60);
+	mu_check(geom::is_valid(mp));
+	mu_check(countPoint(mp, 500, 80) == 1);
+}
+
+MU_TEST(test_topo_clusters) {
+	// The clashing pair, and far away a polygon with a dent of its own (doubled
+	// area 500), which nothing blocks: only the pair is simplified again
+	const MultiPolygon original = fromWkt(dentWkt(true, false, ",((5000 0,5100 0,5100 100,5050 95,5000 100,5000 0))").c_str());
+	mu_check(geom::is_valid(original));
+	MultiPolygon mp = ringByRing(original, 60);
+	mu_check(!geom::is_valid(mp) && countPoint(mp, 5050, 95) == 0);
+	const Ring far = mp[2].outer();
+	simplifyVisTopoClusters(mp, original, 60);
+	mu_check(geom::is_valid(mp));
+	mu_check(countPoint(mp, 500, 980) == 1);
+	mu_check(mp.size() == 3 && samePoints(mp[2].outer(), far));
+}
+
+MU_TEST(test_crossing_fixed_next_to_invalid_input) {
+	// As above, but far away a polygon that is invalid already (a bow tie, as
+	// rounding to tile coordinates makes some, too big for any of its points to be
+	// removed): the rings that simplifying makes cross are still kept apart, the
+	// bow tie is left to the repair
+	const MultiPolygon mp = fromWkt(dentWkt(true, false, ",((5000 0,6000 1000,6000 0,5000 1000,5000 0))").c_str());
+	mu_check(!geom::is_valid(mp) && countPoint(ringByRing(mp, 60), 6000, 1000) == 1);
+	const MultiPolygon result = simplifyVis(mp, 60);
+	mu_check(countPoint(result, 500, 980) == 1);
+	Polygon big, square;
+	for (const auto &p : result) {
+		if (countPoint(MultiPolygon{p}, 500, 980)) big = p;
+		if (countPoint(MultiPolygon{p}, 450, 985)) square = p;
+	}
+	mu_check(!big.outer().empty() && !square.outer().empty() && !geom::intersects(big, square));
+}
+
 MU_TEST_SUITE(test_suite_visvalingam) {
+	MU_RUN_TEST(test_topo_keeps_rings_apart);
+	MU_RUN_TEST(test_topo_as_ring_by_ring);
+	MU_RUN_TEST(test_topo_holes);
+	MU_RUN_TEST(test_topo_clusters);
+	MU_RUN_TEST(test_crossing_fixed_next_to_invalid_input);
 	MU_RUN_TEST(test_polygon_in_a_bay);
 	MU_RUN_TEST(test_hole_in_a_headland);
 	MU_RUN_TEST(test_polygon_in_a_hole);
