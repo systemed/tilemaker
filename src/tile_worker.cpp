@@ -184,6 +184,9 @@ void writeMultiPolygon(
 ) {
 	bbox.scaleGeometry(scaledMultiPolygon, mp);
 	MultiPolygon &current = scaledMultiPolygon;
+	// Rounding to tile coordinates can make a ring go back on itself (a spike):
+	// remove those points (simplified geometry gets this below).
+	if (simplifyLevel == 0) geom::remove_spikes(current);
 	// Set when every polygon of `current` is individually valid after the
 	// Visvalingam repair and remove_spikes changed nothing. Then the validity
 	// check/repair below is a no-op: repair_multi_polygon keeps individually valid
