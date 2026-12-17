@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 
 
 // Stuff to create the priority queue, or min heap.
@@ -387,6 +388,10 @@ struct visFastHeap {
 		}
 		h[i] = object;
 		pos[object.item] = i;
+	}
+
+	void Push(int32_t item, double area) {
+		up(size++, visFastEntry{area, item});
 	}
 
 	// Push without maintaining pos (fixPos() before any other operation).
@@ -829,17 +834,557 @@ MultiPolygon simplifyVis(const MultiPolygon &mp, double max_distance, bool &allV
 	simplifyVisInPlace(output, max_distance, allValid);
 	return output;
 }
+
+// ---------------
+// Visvalingam that keeps the rings from crossing each other
+//
+// The same reduction as visvalingamReference, over all rings of the
+// multipolygon at once (one heap), with one more condition for removing a
+// point B between A and C: the new edge A-C must not touch any other edge
+// (except where it shares an end point with it and doesn't fold back along it),
+// and no vertex may lie strictly inside the triangle A-B-C. Then no edge
+// crosses another one afterwards that didn't cross it before, and no ring is
+// moved across a vertex of another ring, so a valid multipolygon stays valid.
+// A point whose removal fails the test stays, until one of its neighbours is
+// removed and it is tried again with its new triangle.
+//
+// Testing every removal costs several times the plain simplification, and only
+// few removals fail, so the rings are first simplified each on its own. Where
+// that changes the topology (an edge touches another, or the points an edge
+// replaced enclosed a vertex, which so changes sides), those points are put
+// back and simplified again with the test, all other points kept. That repeats
+// while it uncovers new conflicts, and after a few rounds all points are
+// simplified again with the test.
+//
+// The edges are found with a uniform grid over the multipolygon's envelope: an
+// edge is in the grid cells its box covers, with the box, so that most edges
+// near the triangle are passed over without reading their points. The two
+// edges a removal replaces leave the grid and the new one enters it.
+// The tests are exact for the integer tile coordinates this is used with.
+
+namespace {
+
+struct visTopoScratch {
+	std::vector<Point> pt;
+	std::vector<visFastLink> link;
+	std::vector<int32_t> ringOf;
+	std::vector<int32_t> remaining; // points left, per ring
+	std::vector<Ring*> rings;
+	std::vector<Ring> plain; // per ring: its plain simplification, if known (else empty)
+	std::vector<int32_t> ringStart;
+	std::vector<char> inHeap;
+	std::vector<char> active;       // points the current pass may remove
+	std::vector<char> checked;      // edges (by their first point) made by a checked pass, or not simplified
+	std::vector<int32_t> conflicts; // edges (by their first point)
+	std::vector<int32_t> edges;     // the edges, when there are too few for the grid
+	std::vector<visFastEntry> h;
+	std::vector<int32_t> pos;
+	// A grid cell's edges: the edge's box (rounded outwards to floats) and number
+	struct CellEntry { float x0, y0, x1, y1; int32_t g; };
+	std::vector<std::vector<CellEntry>> cells;
+
+	void trim() {
+		if (pt.size() > (1 << 16)) {
+			std::vector<Point>().swap(pt);
+			std::vector<visFastLink>().swap(link);
+			std::vector<int32_t>().swap(ringOf);
+			std::vector<char>().swap(inHeap);
+			std::vector<char>().swap(active);
+			std::vector<char>().swap(checked);
+			std::vector<int32_t>().swap(conflicts);
+			std::vector<int32_t>().swap(edges);
+			std::vector<Ring>().swap(plain);
+			std::vector<visFastEntry>().swap(h);
+			std::vector<int32_t>().swap(pos);
+			std::vector<std::vector<CellEntry>>().swap(cells);
+		}
+	}
+};
+
+// d rounded down / up to a float
+inline float visFloatDown(double d) { float f = float(d); return double(f) > d ? std::nextafter(f, -INFINITY) : f; }
+inline float visFloatUp(double d) { float f = float(d); return double(f) < d ? std::nextafter(f, INFINITY) : f; }
+
+thread_local visTopoScratch visTopoTls;
+
+inline double visOrient(const Point &a, const Point &b, const Point &c) {
+	return (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x());
+}
+inline int visSign(double v) { return (v > 0) - (v < 0); }
+inline bool visSame(const Point &a, const Point &b) { return a.x() == b.x() && a.y() == b.y(); }
+// p, known to be on the line a-b, is on the segment a-b
+inline bool visOnSegment(const Point &a, const Point &b, const Point &p) {
+	return std::min(a.x(), b.x()) <= p.x() && p.x() <= std::max(a.x(), b.x()) &&
+	       std::min(a.y(), b.y()) <= p.y() && p.y() <= std::max(a.y(), b.y());
+}
+// The closed segments p1-p2 and q1-q2 have a point in common
+bool visSegmentsMeet(const Point &p1, const Point &p2, const Point &q1, const Point &q2) {
+	const int d1 = visSign(visOrient(q1, q2, p1)), d2 = visSign(visOrient(q1, q2, p2));
+	const int d3 = visSign(visOrient(p1, p2, q1)), d4 = visSign(visOrient(p1, p2, q2));
+	if (d1 * d2 < 0 && d3 * d4 < 0) return true;
+	return (d1 == 0 && visOnSegment(q1, q2, p1)) || (d2 == 0 && visOnSegment(q1, q2, p2)) ||
+	       (d3 == 0 && visOnSegment(p1, p2, q1)) || (d4 == 0 && visOnSegment(p1, p2, q2));
+}
+
+// Removing B (the new edge A-C) is blocked by the edge q1-q2
+bool visBlocks(const Point &A, const Point &B, const Point &C, int orientABC, const Point &q1, const Point &q2) {
+	// The new edge A-C
+	const Point *x = nullptr, *y = nullptr, *z = nullptr; // shared end point, q's other end, A-C's other end
+	if (visSame(q1, A)) { x = &A; y = &q2; z = &C; }
+	else if (visSame(q1, C)) { x = &C; y = &q2; z = &A; }
+	else if (visSame(q2, A)) { x = &A; y = &q1; z = &C; }
+	else if (visSame(q2, C)) { x = &C; y = &q1; z = &A; }
+	if (x) {
+		// Segments that share an end point and aren't on one line meet only there.
+		// On one line, they overlap when the other ends are on the same side.
+		if (visOrient(A, C, *y) == 0 &&
+		    (y->x() - x->x()) * (z->x() - x->x()) + (y->y() - x->y()) * (z->y() - x->y()) > 0) return true;
+	} else if (visSegmentsMeet(A, C, q1, q2)) return true;
+
+	// A vertex strictly inside the triangle A-B-C
+	if (orientABC != 0) {
+		for (const Point *q : { &q1, &q2 }) {
+			if (visSign(visOrient(A, B, *q)) == orientABC && visSign(visOrient(B, C, *q)) == orientABC &&
+			    visSign(visOrient(C, A, *q)) == orientABC) return true;
+		}
+	}
+	return false;
+}
+
+}
+
+// Simplifies the rings in s.rings together
+static void visTopoRun(visTopoScratch &s, double max_distance) {
+	const double threshold = max_distance * max_distance * 8; // doubled areas, as visvalingamRun
+
+	// All rings' points in one array; a ring's first and last points are kept
+	s.ringStart.clear();
+	s.pt.clear();
+	for (Ring *r : s.rings) {
+		s.ringStart.push_back(s.pt.size());
+		s.pt.insert(s.pt.end(), r->begin(), r->end());
+	}
+	const size_t n = s.pt.size();
+	if (n == 0) return;
+	const Point *pt = s.pt.data();
+	s.link.resize(n);
+	s.ringOf.resize(n);
+	s.remaining.resize(s.rings.size());
+	for (size_t r = 0; r < s.rings.size(); r++) {
+		const int32_t b = s.ringStart[r], m = s.rings[r]->size();
+		s.remaining[r] = m;
+		for (int32_t k = 0; k < m; k++) {
+			s.link[b + k] = visFastLink{ k > 0 ? b + k - 1 : -1, k < m - 1 ? b + k + 1 : -1 };
+			s.ringOf[b + k] = r;
+		}
+	}
+	visFastLink *link = s.link.data();
+	auto resetLinks = [&]() {
+		for (size_t r = 0; r < s.rings.size(); r++) {
+			const int32_t b = s.ringStart[r], m = s.rings[r]->size();
+			s.remaining[r] = m;
+			for (int32_t k = 0; k < m; k++) link[b + k] = visFastLink{ k > 0 ? b + k - 1 : -1, k < m - 1 ? b + k + 1 : -1 };
+		}
+	};
+
+	double minX = pt[0].x(), minY = pt[0].y(), maxX = minX, maxY = minY;
+	for (size_t i = 1; i < n; i++) {
+		minX = std::min(minX, pt[i].x()); maxX = std::max(maxX, pt[i].x());
+		minY = std::min(minY, pt[i].y()); maxY = std::max(maxY, pt[i].y());
+	}
+
+	// The grid of the current edges. Edge number g runs from point g to
+	// link[g].next (-1: no edge, a ring's last point or a removed one).
+	bool useGrid = false; // with few edges, every edge is tested
+	int nx = 1, ny = 1;
+	double cell = 1;
+	auto cellRange = [&](double x0, double y0, double x1, double y1, int &cx0, int &cy0, int &cx1, int &cy1) {
+		cx0 = std::max(0, std::min(nx - 1, int((x0 - minX) / cell)));
+		cx1 = std::max(0, std::min(nx - 1, int((x1 - minX) / cell)));
+		cy0 = std::max(0, std::min(ny - 1, int((y0 - minY) / cell)));
+		cy1 = std::max(0, std::min(ny - 1, int((y1 - minY) / cell)));
+	};
+	// Edge g (from point g to point e) enters / leaves the cells its box covers
+	auto insertEdge = [&](int32_t g, int32_t e) {
+		const Point &a = pt[g], &b = pt[e];
+		const double x0 = std::min(a.x(), b.x()), y0 = std::min(a.y(), b.y());
+		const double x1 = std::max(a.x(), b.x()), y1 = std::max(a.y(), b.y());
+		const visTopoScratch::CellEntry entry{visFloatDown(x0), visFloatDown(y0), visFloatUp(x1), visFloatUp(y1), g};
+		int cx0, cy0, cx1, cy1;
+		cellRange(x0, y0, x1, y1, cx0, cy0, cx1, cy1);
+		for (int cy = cy0; cy <= cy1; cy++)
+			for (int cx = cx0; cx <= cx1; cx++) s.cells[size_t(cy) * nx + cx].push_back(entry);
+	};
+	auto eraseEdge = [&](int32_t g, int32_t e) {
+		const Point &a = pt[g], &b = pt[e];
+		int cx0, cy0, cx1, cy1;
+		cellRange(std::min(a.x(), b.x()), std::min(a.y(), b.y()), std::max(a.x(), b.x()), std::max(a.y(), b.y()), cx0, cy0, cx1, cy1);
+		for (int cy = cy0; cy <= cy1; cy++)
+			for (int cx = cx0; cx <= cx1; cx++) {
+				auto &v = s.cells[size_t(cy) * nx + cx];
+				for (size_t k = 0; k < v.size(); k++)
+					if (v[k].g == g) { v[k] = v.back(); v.pop_back(); break; }
+			}
+	};
+	auto buildGrid = [&]() {
+		size_t edges = 0;
+		for (size_t g = 0; g < n; g++) edges += link[g].next != -1;
+		useGrid = edges > 64;
+		if (!useGrid) {
+			// (edges that are replaced later stay in the list, as -1 edges)
+			s.edges.clear();
+			for (size_t g = 0; g < n; g++) if (link[g].next != -1) s.edges.push_back(g);
+			return;
+		}
+		const double w = std::max(maxX - minX, 1e-9), hgt = std::max(maxY - minY, 1e-9);
+		cell = std::sqrt(w * hgt / double(edges)); // about one edge per cell
+		cell = std::max(cell, std::max(w, hgt) / 1024);
+		nx = std::min(int(w / cell) + 1, 1024);
+		ny = std::min(int(hgt / cell) + 1, 1024);
+		if (s.cells.size() < size_t(nx) * ny) s.cells.resize(size_t(nx) * ny);
+		for (size_t c = 0; c < size_t(nx) * ny; c++) s.cells[c].clear();
+		for (size_t g = 0; g < n; g++) if (link[g].next != -1) insertEdge(g, link[g].next);
+	};
+	// Calls f(g) for the edges whose boxes may meet the box (x0 y0, x1 y1) (some
+	// more than once), until it returns true
+	auto anyEdgeNear = [&](double x0, double y0, double x1, double y1, auto &&f) -> bool {
+		if (!useGrid) {
+			for (int32_t g : s.edges) if (link[g].next != -1 && f(g)) return true;
+			return false;
+		}
+		const float fx0 = visFloatDown(x0), fy0 = visFloatDown(y0), fx1 = visFloatUp(x1), fy1 = visFloatUp(y1);
+		int cx0, cy0, cx1, cy1;
+		cellRange(x0, y0, x1, y1, cx0, cy0, cx1, cy1);
+		for (int cy = cy0; cy <= cy1; cy++)
+			for (int cx = cx0; cx <= cx1; cx++)
+				for (const auto &e : s.cells[size_t(cy) * nx + cx]) {
+					if (e.x1 < fx0 || e.x0 > fx1 || e.y1 < fy0 || e.y0 > fy1) continue;
+					if (f(e.g)) return true;
+				}
+		return false;
+	};
+
+	// Removing point b would make an edge cross another one or move a ring across a vertex
+	auto blocked = [&](int32_t b) -> bool {
+		const int32_t a = link[b].prev, c = link[b].next;
+		const Point &A = pt[a], &B = pt[b], &C = pt[c];
+		const int orientABC = visSign(visOrient(A, B, C));
+		// B on the line A-C: the new edge lies on the two edges it replaces
+		if (orientABC == 0) return false;
+		const double x0 = std::min({A.x(), B.x(), C.x()}), y0 = std::min({A.y(), B.y(), C.y()});
+		const double x1 = std::max({A.x(), B.x(), C.x()}), y1 = std::max({A.y(), B.y(), C.y()});
+		return anyEdgeNear(x0, y0, x1, y1, [&](int32_t g) {
+			// the two edges that are replaced
+			if (g == a || g == b) return false;
+			const Point &q1 = pt[g], &q2 = pt[link[g].next];
+			if (std::max(q1.x(), q2.x()) < x0 || std::min(q1.x(), q2.x()) > x1 ||
+			    std::max(q1.y(), q2.y()) < y0 || std::min(q1.y(), q2.y()) > y1) return false;
+			return visBlocks(A, B, C, orientABC, q1, q2);
+		});
+	};
+
+	// The reduction over the active points; check: only removals that blocked() allows
+	s.h.resize(n + 1);
+	s.pos.resize(n);
+	s.inHeap.assign(n, 0);
+	s.active.assign(n, 1);
+	visFastHeap heap{s.h.data(), s.pos.data()};
+	auto reduce = [&](bool check) {
+		heap.size = 0;
+		for (size_t i = 0; i < n; i++) {
+			s.inHeap[i] = 0;
+			if (!s.active[i] || link[i].prev == -1 || link[i].next == -1) continue;
+			const double area = doubleTriangleArea(pt[link[i].prev], pt[i], pt[link[i].next]);
+			if (area <= threshold) { heap.Push(i, area); s.inHeap[i] = 1; }
+		}
+		auto setArea = [&](int32_t i, double area) {
+			if (!s.active[i] || link[i].prev == -1 || link[i].next == -1) return;
+			if (s.inHeap[i]) heap.Update(i, area);
+			else if (area <= threshold) { heap.Push(i, area); s.inHeap[i] = 1; }
+		};
+		while (heap.size > 0) {
+			const visFastEntry current = heap.h[0];
+			if (current.area > threshold) break;
+			heap.Pop();
+			const int32_t b = current.item;
+			s.inHeap[b] = 0;
+			const int32_t r = s.ringOf[b];
+			if (s.remaining[r] <= 4) continue;
+			if (check && blocked(b)) continue;
+
+			const int32_t a = link[b].prev, c = link[b].next;
+			if (s.remaining[r] == 5) {
+				// The ring becomes a triangle: it must keep an area
+				const int32_t f = s.ringStart[r];
+				const int32_t p1 = link[f].next == b ? c : link[f].next;
+				const int32_t p2 = link[p1].next == b ? c : link[p1].next;
+				if (visOrient(pt[f], pt[p1], pt[p2]) == 0) continue;
+			}
+			if (check && useGrid) {
+				eraseEdge(a, b);
+				eraseEdge(b, c);
+				insertEdge(a, c);
+			}
+			link[a].next = c;
+			link[c].prev = a;
+			link[b] = visFastLink{-1, -1};
+			s.remaining[r]--;
+			s.checked[a] = check;
+
+			if (link[a].prev != -1) setArea(a, std::max(doubleTriangleArea(pt[link[a].prev], pt[a], pt[c]), current.area));
+			if (link[c].next != -1) setArea(c, std::max(doubleTriangleArea(pt[a], pt[c], pt[link[c].next]), current.area));
+		}
+	};
+
+	// v lies strictly inside the ring of the points a..c (in the array) closed by c-a
+	auto strictlyInside = [&](const Point &v, int32_t a, int32_t c) {
+		bool in = false;
+		for (int32_t k = a; k <= c; k++) {
+			const Point &p = pt[k], &q = pt[k == c ? a : k + 1];
+			const double o = visOrient(p, q, v);
+			if (o == 0 && visOnSegment(p, q, v)) return false;
+			if ((p.y() > v.y()) != (q.y() > v.y()) && ((q.y() > p.y()) ? o > 0 : o < 0)) in = !in;
+		}
+		return in;
+	};
+	// The edges that make the result differ in topology from the input: an edge
+	// a-c of the unchecked simplification that touches another edge (except at
+	// a shared end point, without folding back along it), or whose points a..c
+	// (the points it replaced and it) enclose a vertex, which so changes sides.
+	// Appends them (by their first point) to s.conflicts. Edges that replaced
+	// nothing, or that a checked pass made, aren't tested: their conflicts with
+	// the others are found from the others, and those among them are the
+	// input's own (where it isn't valid itself), which this can't fix.
+	auto findConflicts = [&]() {
+		s.conflicts.clear();
+		for (size_t ai = 0; ai < n; ai++) {
+			const int32_t a = ai, c = link[a].next;
+			if (c == -1 || c == a + 1 || s.checked[a]) continue;
+			const Point &A = pt[a], &C = pt[c];
+			bool bad = anyEdgeNear(std::min(A.x(), C.x()), std::min(A.y(), C.y()), std::max(A.x(), C.x()), std::max(A.y(), C.y()),
+				[&](int32_t g) { return g != a && visBlocks(A, A, C, 0, pt[g], pt[link[g].next]); });
+			if (!bad && c > a + 1) {
+				double x0 = A.x(), y0 = A.y(), x1 = x0, y1 = y0;
+				for (int32_t k = a + 1; k <= c; k++) {
+					x0 = std::min(x0, pt[k].x()); x1 = std::max(x1, pt[k].x());
+					y0 = std::min(y0, pt[k].y()); y1 = std::max(y1, pt[k].y());
+				}
+				bad = anyEdgeNear(x0, y0, x1, y1, [&](int32_t g) {
+					const Point &v = pt[g];
+					if (g == a || g == c || v.x() < x0 || v.x() > x1 || v.y() < y0 || v.y() > y1) return false;
+					return strictlyInside(v, a, c);
+				});
+			}
+			if (bad) s.conflicts.push_back(a);
+		}
+	};
+
+	// Links ring r as its plain simplification s.plain[r] (a subsequence of the
+	// ring, possibly reversed); false if it isn't one
+	auto linkPlain = [&](size_t r) -> bool {
+		const Ring &q = s.plain[r];
+		const int32_t b = s.ringStart[r], m = s.rings[r]->size(), k = q.size();
+		if (k >= 2 && k <= m) {
+			for (int dir = 0; dir < 2; dir++) {
+				// match q (forwards, or backwards) to the ring's points in order: the
+				// first to the first, the last to the last, the others in between
+				for (int32_t i = b; i < b + m; i++) link[i] = visFastLink{-1, -1};
+				int32_t j = b, prev = -1, t = 0;
+				for (; t < k; t++) {
+					const Point &want = q[dir == 0 ? t : k - 1 - t];
+					if (t == k - 1) j = b + m - 1;
+					else if (t > 0) while (j < b + m - 1 && !visSame(pt[j], want)) j++;
+					if (j <= prev || !visSame(pt[j], want) || (t > 0 && t < k - 1 && j == b + m - 1)) break;
+					link[j].prev = prev;
+					if (prev != -1) link[prev].next = j;
+					prev = j++;
+				}
+				if (t == k) {
+					s.remaining[r] = k;
+					return true;
+				}
+			}
+		}
+		for (int32_t i = 0; i < m; i++) link[b + i] = visFastLink{ i > 0 ? b + i - 1 : -1, i < m - 1 ? b + i + 1 : -1 };
+		s.remaining[r] = m;
+		return false;
+	};
+
+	// Simplify every ring on its own (or take that from s.plain), then repair
+	// locally: the points that the conflicting edges replaced are put back and
+	// simplified again, this time checked, with all other points kept. Putting
+	// them back can uncover a conflict with a kept edge of the unchecked
+	// simplification, so this repeats until there is none; every round turns
+	// some of those edges into checked ones.
+	s.checked.assign(n, 0);
+	bool havePlain = s.plain.size() == s.rings.size();
+	for (size_t r = 0; r < s.rings.size() && havePlain; r++) havePlain = linkPlain(r);
+	if (!havePlain) {
+		resetLinks();
+		reduce(false);
+	}
+	buildGrid();
+	for (int round = 0; ; round++) {
+		findConflicts();
+		bool restored = false;
+		std::fill(s.active.begin(), s.active.end(), 0);
+		for (int32_t a : s.conflicts) {
+			const int32_t c = link[a].next;
+			if (c == a + 1) continue;
+			restored = true;
+			for (int32_t k = a + 1; k < c; k++) { link[k] = visFastLink{k - 1, k + 1}; s.active[k] = 1; }
+			link[a].next = a + 1;
+			link[c].prev = c - 1;
+			s.remaining[s.ringOf[a]] += c - a - 1;
+		}
+		if (!restored) break;
+		if (round == 8) {
+			// (rare: then all points are simplified again, checked)
+			resetLinks();
+			std::fill(s.active.begin(), s.active.end(), 1);
+			buildGrid();
+			reduce(true);
+			break;
+		}
+		buildGrid();
+		reduce(true);
+	}
+
+	for (size_t r = 0; r < s.rings.size(); r++) {
+		Ring &ring = *s.rings[r];
+		if (ring.empty()) continue; // it has no points in the arrays
+		ring.clear();
+		for (int32_t i = s.ringStart[r]; i != -1; i = link[i].next) ring.push_back(pt[i]);
+	}
+	s.trim();
+}
+
+void simplifyVisTopo(MultiPolygon &mp, double max_distance) {
+	visTopoScratch &s = visTopoTls;
+	s.rings.clear();
+	s.plain.clear();
+	for (auto &p : mp) {
+		s.rings.push_back(&p.outer());
+		for (auto &r : p.inners()) s.rings.push_back(&r);
+	}
+	visTopoRun(s, max_distance);
+}
+
+// The polygons of mp (the result of simplifyVisInPlace on original) fall into
+// clusters: polygons whose boxes (in original) overlap, directly or through
+// others, are in one cluster. Simplifying only removes points, so polygons of
+// different clusters stay apart. A cluster whose simplified polygons are each
+// valid and pairwise apart stays as it is; the others are simplified again
+// from original with simplifyVisTopo. So the slower simplification only runs
+// where rings would cross, which is mostly a few polygons of a multipolygon.
+void simplifyVisTopoClusters(MultiPolygon &mp, const MultiPolygon &original, double max_distance) {
+	const size_t n = mp.size();
+	if (n != original.size()) { mp = original; simplifyVisTopo(mp, max_distance); return; }
+	// orientation doesn't matter here (the caller corrects it), but Boost's validity check needs it
+	geom::correct(mp);
+
+	auto envelope = [](const Polygon &p) {
+		Box b(p.outer().empty() ? Point(0, 0) : p.outer()[0], p.outer().empty() ? Point(0, 0) : p.outer()[0]);
+		auto add = [&b](const Ring &r) { for (const Point &q : r) geom::expand(b, q); };
+		add(p.outer());
+		for (const auto &r : p.inners()) add(r);
+		return b;
+	};
+	std::vector<Box> box(n), simplifiedBox(n);
+	for (size_t i = 0; i < n; i++) { box[i] = envelope(original[i]); simplifiedBox[i] = envelope(mp[i]); }
+	auto overlap = [](const Box &a, const Box &b) {
+		return a.min_corner().x() <= b.max_corner().x() && b.min_corner().x() <= a.max_corner().x() &&
+		       a.min_corner().y() <= b.max_corner().y() && b.min_corner().y() <= a.max_corner().y();
+	};
+
+	// Union-find over the overlapping boxes (a sweep in x)
+	std::vector<uint32_t> parent(n);
+	for (size_t i = 0; i < n; i++) parent[i] = i;
+	auto find = [&parent](uint32_t i) {
+		while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+		return i;
+	};
+	std::vector<uint32_t> order(n), active;
+	for (size_t i = 0; i < n; i++) order[i] = i;
+	std::sort(order.begin(), order.end(), [&box](uint32_t a, uint32_t b) { return box[a].min_corner().x() < box[b].min_corner().x(); });
+	for (uint32_t i : order) {
+		const double x = box[i].min_corner().x();
+		active.erase(std::remove_if(active.begin(), active.end(), [&](uint32_t a) { return box[a].max_corner().x() < x; }), active.end());
+		for (uint32_t a : active)
+			if (overlap(box[a], box[i])) parent[find(a)] = find(i);
+		active.push_back(i);
+	}
+
+	// The clusters' polygons, cluster by cluster
+	std::vector<uint32_t> members(n);
+	for (size_t i = 0; i < n; i++) members[i] = i;
+	std::vector<uint32_t> root(n);
+	for (size_t i = 0; i < n; i++) root[i] = find(i);
+	std::sort(members.begin(), members.end(), [&root](uint32_t a, uint32_t b) { return root[a] < root[b] || (root[a] == root[b] && a < b); });
+
+	visTopoScratch &s = visTopoTls;
+	for (size_t b = 0; b < n; ) {
+		size_t e = b;
+		while (e < n && root[members[e]] == root[members[b]]) e++;
+		bool ok = true;
+		for (size_t k = b; k < e && ok; k++) {
+			const Polygon &p = mp[members[k]];
+			ok = polygonDefinitelyValid(p) || geom::is_valid(p);
+		}
+		for (size_t k = b; k < e && ok; k++)
+			for (size_t l = k + 1; l < e && ok; l++) {
+				const uint32_t i = members[k], j = members[l];
+				if (!overlap(simplifiedBox[i], simplifiedBox[j])) continue;
+				ok = polygonsDefinitelyApart(mp[i], mp[j]) || !geom::intersects(mp[i], mp[j]);
+			}
+		if (!ok) {
+			// the cluster's polygons from original, with their plain simplification
+			s.rings.clear();
+			s.plain.clear();
+			for (size_t k = b; k < e; k++) {
+				Polygon &p = mp[members[k]];
+				s.plain.push_back(std::move(p.outer()));
+				for (auto &r : p.inners()) s.plain.push_back(std::move(r));
+				p = original[members[k]];
+				s.rings.push_back(&p.outer());
+				for (auto &r : p.inners()) s.rings.push_back(&r);
+			}
+			visTopoRun(s, max_distance);
+		}
+		b = e;
+	}
+}
+
+// Is mp valid as a whole, whichever way its rings are oriented? (Rings in tile
+// coordinates are reversed, because y points down there.)
+static bool validInAnyOrientation(const MultiPolygon &mp) {
+	if (multiPolygonDefinitelyValidOrReversed(mp) != 0) return true;
+	MultiPolygon corrected = mp;
+	geom::correct(corrected);
+	RingPointIndexScope pointIndex;
+	return geom::is_valid(corrected);
+}
+
 // The same as mp = simplifyVis(mp, max_distance, allValid), without new rings
 void simplifyVisInPlace(MultiPolygon &mp, double max_distance, bool &allValid) {
 	const double threshold = max_distance * max_distance * 4;
+	const size_t retain = 4;
+	static thread_local MultiPolygon original;
+	original = mp;
 	for (auto &p : mp) {
-		visvalingamInPlace(p.outer(), threshold, 4);
-		for (auto &ring : p.inners()) visvalingamInPlace(ring, threshold, 4);
+		visvalingamInPlace(p.outer(), threshold, retain);
+		for (auto &ring : p.inners()) visvalingamInPlace(ring, threshold, retain);
 	}
-	// Per-ring simplification can leave the multipolygon invalid. Use the
-	// area-preserving repair instead of a bare make_valid: on large/complex
-	// geometries an unconditional dissolve can collapse the polygon and drop
-	// almost all of its area (which showed up as missing lake tiles at low
+	// Per-ring simplification can leave rings that cross each other, also rings of
+	// different polygons, which the repair below can't see: it goes polygon by
+	// polygon. Few geometries need it, so only those are repaired where the rings
+	// cross: the points there are simplified again with the check that keeps the
+	// rings apart, all others stay. Crossings that were there before already
+	// (rounding to tile coordinates makes some) are left to the repair below.
+	if (!validInAnyOrientation(mp)) simplifyVisTopoClusters(mp, original, max_distance);
+	// For the rest, use the area-preserving repair instead of a bare make_valid: on
+	// large/complex geometries an unconditional dissolve can collapse the polygon
+	// and drop almost all of its area (which showed up as missing lake tiles at low
 	// zoom). repair_multi_polygon keeps the simplified geometry untouched if a
 	// repair would not preserve the covered area.
 	allValid = repair_multi_polygon(mp);
