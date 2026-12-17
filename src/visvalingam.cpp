@@ -1252,6 +1252,7 @@ static void visTopoRun(visTopoScratch &s, double max_distance) {
 
 	for (size_t r = 0; r < s.rings.size(); r++) {
 		Ring &ring = *s.rings[r];
+		if (ring.empty()) continue; // it has no points in the arrays
 		ring.clear();
 		for (int32_t i = s.ringStart[r]; i != -1; i = link[i].next) ring.push_back(pt[i]);
 	}

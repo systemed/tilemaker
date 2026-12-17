@@ -160,6 +160,20 @@ MU_TEST(test_topo_holes) {
 	mu_check(countPoint(mp, 500, 80) == 1);
 }
 
+MU_TEST(test_topo_empty_rings) {
+	// Empty rings stay empty, wherever they are
+	MultiPolygon expected = fromWkt(dentWkt(true, false).c_str());
+	MultiPolygon mp = expected;
+	mp.insert(mp.begin() + 1, Polygon());
+	mp[0].inners().push_back(Ring());
+	mp.push_back(Polygon());
+	simplifyVisTopo(expected, 60);
+	simplifyVisTopo(mp, 60);
+	mu_check(mp.size() == 4 && mp[1].outer().empty() && mp[3].outer().empty());
+	mu_check(mp[0].inners().size() == 1 && mp[0].inners()[0].empty());
+	mu_check(samePoints(mp[0].outer(), expected[0].outer()) && samePoints(mp[2].outer(), expected[1].outer()));
+}
+
 MU_TEST(test_topo_clusters) {
 	// The clashing pair, and far away a polygon with a dent of its own (doubled
 	// area 500), which nothing blocks: only the pair is simplified again
@@ -195,6 +209,7 @@ MU_TEST_SUITE(test_suite_visvalingam) {
 	MU_RUN_TEST(test_topo_keeps_rings_apart);
 	MU_RUN_TEST(test_topo_as_ring_by_ring);
 	MU_RUN_TEST(test_topo_holes);
+	MU_RUN_TEST(test_topo_empty_rings);
 	MU_RUN_TEST(test_topo_clusters);
 	MU_RUN_TEST(test_crossing_fixed_next_to_invalid_input);
 	MU_RUN_TEST(test_polygon_in_a_bay);
