@@ -4,6 +4,7 @@
 #include <boost/geometry/geometries/segment.hpp>
 #include <boost/geometry/index/rtree.hpp>
 #include <boost/geometry/algorithms/buffer.hpp>
+#include <boost/geometry/algorithms/point_on_surface.hpp>
 #include <boost/geometry/strategies/buffer.hpp>
 
 #include "geometry/correct.hpp"
@@ -1401,7 +1402,56 @@ static bool repair_one_polygon_reverse(Polygon &p, double minArea, double maxAre
 	return revValid;
 }
 
-// Steps 1) and 2) of the repair: appends the result to out and returns true on success.
+// Puts a polygon together again from its rings: each one is resolved on its own, and
+// the holes are cut out one after the other. Cutting them all at once, as the dissolve
+// does, can make Boost's difference return nothing, or next to nothing. Returns false
+// if a cut goes wrong, or if it would take too long.
+static bool repair_ring_by_ring(const Polygon &p, MultiPolygon &result)
+{
+	if (double(p.inners().size()) * geom::num_points(p) > 2E7) return false;
+	auto resolve = [](const Ring &ring) {
+		Polygon single;
+		single.outer() = ring;
+		geom::correct(single);
+		MultiPolygon resolved;
+		geometry::correct(single, resolved, 1E-12);
+		return resolved;
+	};
+	result = resolve(p.outer());
+	double area = geom::area(result);
+	for (const Ring &ring : p.inners()) {
+		if (ring.size() < 4) continue;
+		const MultiPolygon hole = resolve(ring);
+		if (hole.empty()) continue;
+		MultiPolygon rest;
+		geom::difference(result, hole, rest);
+		// No more than the hole may be gone
+		const double restArea = geom::area(rest), tolerance = 1E-9 * area;
+		if (restArea < area - geom::area(hole) - tolerance || restArea > area + tolerance) return false;
+		result = std::move(rest);
+		area = restArea;
+	}
+	return !result.empty();
+}
+
+// Does a repaired polygon cover holes that p has, also holes outside its outer ring? Small
+// ones (together less than 1/10000 of the polygon) don't count.
+static bool fills_holes(const Polygon &p, const MultiPolygon &repaired)
+{
+	double filled = 0;
+	for (const Ring &ring : p.inners()) {
+		if (ring.size() < 4) continue;
+		Polygon hole;
+		hole.outer() = ring;
+		geom::correct(hole);
+		Point inside;
+		geom::point_on_surface(hole, inside);
+		if (geom::within(inside, hole) && geom::within(inside, repaired)) filled += geom::area(hole);
+	}
+	return filled > 1E-4 * std::abs(geom::area(p));
+}
+
+// Steps 1) to 3) of the repair: appends the result to out and returns true on success.
 static bool repair_one_polygon_rest(const Polygon &p, double minArea, double maxArea, MultiPolygon &out)
 {
 	auto acceptable = [&](const MultiPolygon &candidate) {
@@ -1419,10 +1469,24 @@ static bool repair_one_polygon_rest(const Polygon &p, double minArea, double max
 			return true;
 		}
 	} catch (const std::exception &) {
-		// fall through to the buffer attempt
+		// fall through to the next attempt
 	}
 
-	// 2) Zero-width buffer as a last resort.
+	// 2) The same with the holes cut out one by one.
+	if (!p.inners().empty()) {
+		try {
+			MultiPolygon fixed;
+			if (repair_ring_by_ring(p, fixed) && acceptable(fixed)) {
+				for (auto &fp : fixed) out.push_back(std::move(fp));
+				return true;
+			}
+		} catch (const std::exception &) {
+			// fall through to the buffer attempt
+		}
+	}
+
+	// 3) Zero-width buffer as a last resort. It can lose holes that touch or cross another
+	// ring, which would cover an island: rather keep the polygon as it is then.
 	try {
 		MultiPolygon buffered;
 		geom::strategy::buffer::distance_symmetric<double> distanceStrategy(0.0);
@@ -1431,9 +1495,13 @@ static bool repair_one_polygon_rest(const Polygon &p, double minArea, double max
 		geom::strategy::buffer::end_flat endStrategy;
 		geom::strategy::buffer::point_square pointStrategy;
 
-		geom::buffer(p, buffered, distanceStrategy, sideStrategy, joinStrategy, endStrategy, pointStrategy);
+		// The buffer relies on the orientation of the rings: if they are reversed, as they
+		// are in tile coordinates, it fills every hole.
+		Polygon oriented = p;
+		geom::correct(oriented);
+		geom::buffer(oriented, buffered, distanceStrategy, sideStrategy, joinStrategy, endStrategy, pointStrategy);
 		geom::correct(buffered);
-		if (acceptable(buffered)) {
+		if (acceptable(buffered) && !fills_holes(p, buffered)) {
 			for (auto &bp : buffered) out.push_back(std::move(bp));
 			return true;
 		}
@@ -1504,7 +1572,8 @@ bool repair_multi_polygon(MultiPolygon &mp, bool knownInvalid, bool *wholeValid,
 		// that was not simplified. Applying it to simplified geometry would be
 		// wrong: it rejects legitimate repairs there and measurably made things
 		// worse (5 -> 20 invalid features in one tile).
-		const double origArea = std::abs(geom::area(p));
+		// (Holes outside the outer ring would count as area: it can't be more than the outer ring's.)
+		const double origArea = std::min(std::abs(geom::area(p)), std::abs(geom::area(p.outer())));
 		const double maxArea = areaBound == AreaBound::Strict
 		                     ? 1.01 * origArea
 		                     : std::numeric_limits<double>::infinity();
@@ -1523,6 +1592,75 @@ bool repair_multi_polygon(MultiPolygon &mp, bool knownInvalid, bool *wholeValid,
 	// A single valid polygon is a valid multipolygon
 	if (wholeValid) *wholeValid = allValid && mp.size() == 1;
 	return allValid;
+}
+
+// ---------------
+// Rounding to tile coordinates
+
+static bool onGrid(const MultiPolygon &mp) {
+	auto ringOnGrid = [](const Ring &ring) {
+		for (const Point &p : ring)
+			if (p.x() != std::floor(p.x()) || p.y() != std::floor(p.y())) return false;
+		return true;
+	};
+	for (const auto &p : mp) {
+		if (!ringOnGrid(p.outer())) return false;
+		for (const auto &ring : p.inners())
+			if (!ringOnGrid(ring)) return false;
+	}
+	return true;
+}
+
+// Rounds every point to the nearest grid point, and drops the rings that collapse (the
+// writer does that too)
+static void roundPoints(MultiPolygon &mp) {
+	// false if nothing is left of the ring
+	auto roundRing = [](Ring &ring) {
+		std::size_t n = 0;
+		for (const Point &p : ring) {
+			const Point q(std::floor(p.x() + 0.5), std::floor(p.y() + 0.5));
+			if (n == 0 || q.x() != ring[n - 1].x() || q.y() != ring[n - 1].y()) ring[n++] = q;
+		}
+		ring.resize(n);
+		return n > 3 && geom::area(ring) != 0;
+	};
+	for (auto &p : mp) {
+		if (!roundRing(p.outer())) { p.outer().clear(); continue; }
+		p.inners().erase(std::remove_if(p.inners().begin(), p.inners().end(),
+			[&](Ring &ring) { return !roundRing(ring); }), p.inners().end());
+	}
+	mp.erase(std::remove_if(mp.begin(), mp.end(), [](const Polygon &p) { return p.outer().empty(); }), mp.end());
+}
+
+bool round_to_grid(MultiPolygon &mp) {
+	if (onGrid(mp)) return true;
+
+	// Each repair can bring in new points between the grid points, so this may take more
+	// than one round. It settles quickly or not at all.
+	const int maxRounds = 4;
+	// The rings cross by a grid unit at most, so undoing that hardly changes the area. A
+	// repair that changes it by more than this has cut something off, or filled a hole (an
+	// island would be gone). In square tile units: well below a pixel. (Outer rings and
+	// holes on their own can change by more, when a hole that touches the edge opens.)
+	const double maxAreaChange = 16;
+
+	MultiPolygon rounded = mp;
+	double area = 0;
+	for (int i = 0; i < maxRounds; i++) {
+		if (i > 0) repair_multi_polygon(rounded, /*knownInvalid=*/ true);
+		roundPoints(rounded);
+		geom::remove_spikes(rounded);
+		geom::correct(rounded);
+		if (i == 0) area = geom::area(rounded);
+		else if (std::abs(geom::area(rounded) - area) > maxAreaChange) return false;
+
+		RingPointIndexScope pointIndex;
+		if (multiPolygonDefinitelyValid(rounded) || geom::is_valid(rounded)) {
+			mp = std::move(rounded);
+			return true;
+		}
+	}
+	return false;
 }
 
 // ---------------

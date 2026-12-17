@@ -283,7 +283,119 @@ MU_TEST(test_ring_point_index_scope) {
 	}
 }
 
+static double holeArea(const MultiPolygon &mp) {
+	double area = 0;
+	for (const auto &p : mp)
+		for (const auto &ring : p.inners()) area += std::abs(geom::area(ring));
+	return area;
+}
+
+// Reads without correcting the orientation: these are in tile coordinates
+static MultiPolygon fromTileWkt(const char *wkt) {
+	MultiPolygon mp;
+	geom::read_wkt(wkt, mp);
+	return mp;
+}
+
+MU_TEST(test_repair_keeps_holes) {
+	// Simplified polygons from real tiles, with holes that cross the outer ring. Cutting out
+	// all holes at once returns nothing with Boost 1.83, and a zero-width buffer fills them.
+	MultiPolygon lake = fromTileWkt("MULTIPOLYGON(((2191 1773,2217 1810,2211 1886,2237 1921,2204 1899,2205 1818,2191 1773),"
+		"(2194 1775,2205 1813,2206 1799,2194 1775),(2208 1818,2204 1847,2210 1843,2208 1818),(2210 1869,2208 1894,2211 1886,2210 1869)))");
+	mu_check(!geom::is_valid(lake));
+	mu_check(repair_multi_polygon(lake));
+	mu_check(geom::is_valid(lake));
+	mu_check(std::abs(geom::area(lake) - 1126.7) < 1 && std::abs(holeArea(lake) - 29.5) < 1);
+
+	MultiPolygon river = fromTileWkt("MULTIPOLYGON(((4116 1135,4080 1157,4054 1203,4055 1234,4031 1300,3989 1303,3970 1280,4012 1275,"
+		"4022 1259,4010 1212,4048 1156,4054 1203,4080 1157,4116 1135),(4020 1200,4011 1212,4024 1248,4032 1214,4020 1200),"
+		"(4038 1176,4026 1194,4034 1234,4014 1290,4028 1282,4052 1219,4038 1176),(4034 1280,4018 1299,4031 1300,4034 1280),"
+		"(4005 1292,4010 1276,3973 1275,4005 1292)))");
+	mu_check(!geom::is_valid(river));
+	mu_check(repair_multi_polygon(river));
+	mu_check(geom::is_valid(river));
+	mu_check(std::abs(geom::area(river) - 2454.9) < 1 && std::abs(holeArea(river) - 2126.9) < 1);
+}
+
+MU_TEST(test_repair_never_covers_holes) {
+	// The outer ring is a sliver next to its holes, which a zero-width buffer would cover.
+	// It depends on the Boost version if another repair works. If not, the polygon is kept
+	const MultiPolygon mp = fromTileWkt("MULTIPOLYGON(((2075 3273,2075 3327,2073 3323,2075 3273),(2070 3305,2073 3324,2075 3321,2070 3305),"
+		"(2029 3372,2026 3375,2030 3383,2029 3372),(2033 3366,2028 3396,2037 3375,2033 3366),(2025 3395,2026 3391,2017 3390,2025 3395),"
+		"(2035 3367,2038 3371,2043 3361,2035 3367),(2038 3361,2049 3352,2045 3352,2038 3361),(2057 3347,2062 3342,2065 3338,2057 3347)))");
+	MultiPolygon repaired = mp;
+	if (repair_multi_polygon(repaired)) {
+		mu_check(geom::is_valid(repaired));
+		mu_check(geom::area(repaired) <= std::abs(geom::area(mp[0].outer())));
+	} else {
+		mu_check(repaired.size() == 1 && geom::num_points(repaired) == geom::num_points(mp));
+	}
+}
+
+// The coordinates as the writer puts them into the tile
+static MultiPolygon truncated(MultiPolygon mp) {
+	geom::for_each_point(mp, [](Point &p) { p = Point(int(p.x()), int(p.y())); });
+	return mp;
+}
+
+static void checkRounds(const char *wkt, std::size_t polygons) {
+	const MultiPolygon mp = fromWkt(wkt);
+	mu_check(geom::is_valid(mp));
+	mu_check(!geom::is_valid(truncated(mp)));
+
+	MultiPolygon rounded = mp;
+	mu_check(round_to_grid(rounded));
+	mu_check(geom::equals(rounded, truncated(rounded)));
+	mu_check(geom::is_valid(rounded));
+	mu_check(rounded.size() == polygons);
+	mu_check(std::abs(geom::area(rounded) - geom::area(mp)) < geom::perimeter(mp) / 2);
+}
+
+MU_TEST(test_round_to_grid) {
+	// Repaired polygons whose new points lie between grid points. Rounding is enough here:
+	checkRounds("MULTIPOLYGON(((793.7777777777778 2486.3333333333335,798 2485,788 2478,779 2491,"
+		"789.5197740112994 2487.677966101695,789 2483,794 2486,793.7777777777778 2486.3333333333335)))", 1);
+	// Here the rounded ring touches itself, which takes a repair:
+	checkRounds("MULTIPOLYGON(((2967.7017543859647 3481,2967 3441,2895 3446,2898 3616,2970 3612,"
+		"2967.7068965517242 3481.2931034482758,2965 3484,2965 3481,2967.7017543859647 3481)))", 1);
+}
+
+MU_TEST(test_round_to_grid_keeps_integers) {
+	// Integer coordinates are left alone, also if they are invalid
+	const MultiPolygon mp = fromWkt("MULTIPOLYGON(((0 0,10 10,10 0,0 10,0 0)),((20 0,20 5,25 5,20 0)))");
+	MultiPolygon rounded = mp;
+	mu_check(round_to_grid(rounded));
+	mu_check(rounded.size() == 2 && rounded[0].outer().size() == 5);
+	for (std::size_t i = 0; i < 5; i++) mu_check(geom::equals(rounded[0].outer()[i], mp[0].outer()[i]));
+}
+
+MU_TEST(test_round_to_grid_keeps_islands) {
+	// Rounded, the outline of the hole crosses itself. If the repair gives up the hole,
+	// the result must not be used
+	const MultiPolygon mp = fromWkt("MULTIPOLYGON(((1024 2498,1024 2047,-1 2047,-1 2498,1024 2498),"
+		"("
+		"622.85714285714289 2117.7142857142858,622 2116,620 2116,619 2114,621 2114,621 2111,623 2112,"
+		"620 2110,622 2110,620 2108,623 2108,627 2106,625 2104,624 2106,621 2106,620 2103,625 2099,"
+		"627 2099,627 2102,626 2103,630 2103,631 2101,628 2101,628 2099,629 2097,627 2098,625 2097,"
+		"628 2091,635 2096,637 2101,635 2111,632 2116,632 2118,634 2115,634 2119,629 2128,626 2130,"
+		"623 2128,624 2123,625 2122,623 2120,624 2120,624 2118,622.85714285714289 2117.7142857142858),"
+		"(622.66666666666663 2117.6666666666665,620 2117,621 2116,622.66666666666663 2117.6666666666665"
+		")))");
+	MultiPolygon rounded = mp;
+	round_to_grid(rounded);
+	double holes = 0, expected = 0;
+	for (const auto &p : rounded) for (const auto &ring : p.inners()) holes += std::abs(geom::area(ring));
+	for (const auto &ring : mp[0].inners()) expected += std::abs(geom::area(ring));
+	mu_check(expected > 300);
+	mu_check(std::abs(holes - expected) < 60);
+}
+
 MU_TEST_SUITE(test_suite_geom) {
+	MU_RUN_TEST(test_repair_keeps_holes);
+	MU_RUN_TEST(test_repair_never_covers_holes);
+	MU_RUN_TEST(test_round_to_grid);
+	MU_RUN_TEST(test_round_to_grid_keeps_integers);
+	MU_RUN_TEST(test_round_to_grid_keeps_islands);
 	MU_RUN_TEST(test_ring_point_index_scope);
 	MU_RUN_TEST(test_rect_clip_concave);
 	MU_RUN_TEST(test_rect_clip_holes);
