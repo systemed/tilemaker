@@ -78,6 +78,17 @@ With `"tile_format": "mlt"`, tilemaker writes [MapLibre Tiles](https://maplibre.
 * MLT stores each attribute as a typed column per layer. If the same attribute is written as an integer for some features and as a number with decimals for others in one layer, the integers are stored as doubles. Other mixed types (e.g. a number for some features and a string for others) are stored as strings.
 * `--merge` isn't supported with MLT output.
 
+**Pre-tessellation.** MLT can store polygons together with the triangles they are drawn with, so the client doesn't have to compute them (MapLibre Native uses them). That saves the client work for complex shapes such as forests at mid zooms, at the cost of larger tiles: the triangles can double a layer's size. Turn it on per layer:
+
+* `pre_tessellate` - write the polygons of this layer with triangles (defaults to `false`)
+* `pre_tessellate_minzoom`, `pre_tessellate_maxzoom` - only at these zoom levels (default: the layer's own `minzoom` and `maxzoom`)
+
+```json
+"landcover": { "minzoom": 7, "maxzoom": 14, "pre_tessellate": true, "pre_tessellate_minzoom": 8, "pre_tessellate_maxzoom": 12 }
+```
+
+The outlines are kept, so `line` styles on these polygons still work. The setting applies to the whole layer: tiles in which the layer also has points or lines are written without triangles (tilemaker warns once). For layers that are combined with `write_to`, set it on the layer that is written to. To tessellate only some features, write them to a layer of their own from Lua, e.g. `Layer("landcover_detail", true)`.
+
 ### Advanced layer configuration
 
 You can add optional parameters to layers:

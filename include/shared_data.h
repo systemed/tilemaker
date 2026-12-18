@@ -54,7 +54,16 @@ struct LayerDef {
 	// repair must not GROW the polygon, because growing means a hole was filled
 	// and an island would silently disappear.
 	bool repairPolygons = false;
-	
+	// MLT pre-tessellation: also set after addLayer(). Polygons in this layer are
+	// written with triangles at zoom levels preTessellateMinzoom..preTessellateMaxzoom.
+	bool preTessellate = false;
+	uint preTessellateMinzoom = 0;
+	uint preTessellateMaxzoom = 0;
+
+	bool preTessellateAt(uint zoom) const {
+		return preTessellate && zoom >= preTessellateMinzoom && zoom <= preTessellateMaxzoom;
+	}
+
 	const bool useColumn(std::string &col) {
 		return allSourceColumns || (std::find(sourceColumns.begin(), sourceColumns.end(), col) != sourceColumns.end());
 	}

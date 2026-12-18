@@ -1,5 +1,8 @@
 /*! \file */
 #include "mlt_writer.h"
+#include <algorithm>
+#include <iostream>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,12 +39,30 @@ void widenMixedNumericColumns(mlt::Encoder::Layer& layer) {
 	}
 }
 
+// The encoder only tessellates layers that contain nothing but polygons, and writes other
+// layers as they are. Say so once per layer, rather than leave the setting without effect.
+void warnIfNotAllPolygons(const mlt::Encoder::Layer& layer) {
+	using GeometryType = mlt::Encoder::GeometryType;
+	const bool allPolygons = std::all_of(layer.features.begin(), layer.features.end(), [](const auto& f) {
+		return f.geometry.type == GeometryType::POLYGON || f.geometry.type == GeometryType::MULTIPOLYGON;
+	});
+	if (allPolygons) return;
+
+	static std::mutex mutex;
+	static std::unordered_set<std::string> warned;
+	std::lock_guard<std::mutex> lock(mutex);
+	if (warned.insert(layer.name).second)
+		std::cerr << "pre_tessellate: layer " << layer.name << " has points or lines in some tiles; "
+		          << "these tiles are written without triangles" << std::endl;
+}
+
 } // namespace
 
-void encodeMltTile(std::vector<mlt::Encoder::Layer>& layers, bool includeIds, bool compressed, std::string& output) {
+void encodeMltTile(std::vector<mlt::Encoder::Layer>& layers, const std::vector<bool>& preTessellate,
+                   bool includeIds, bool compressed, std::string& output) {
 	thread_local const mlt::Encoder encoder;
 
-	const auto config = mlt::EncoderConfig::with([&](mlt::EncoderConfig& c) {
+	auto config = mlt::EncoderConfig::with([&](mlt::EncoderConfig& c) {
 		c.includeIds = includeIds;
 		// Feature order within a layer carries the profile's ZOrder, so it must be preserved
 		c.sortFeatures = false;
@@ -58,6 +79,23 @@ void encodeMltTile(std::vector<mlt::Encoder::Layer>& layers, bool includeIds, bo
 
 	for (auto& layer : layers) widenMixedNumericColumns(layer);
 
-	std::vector<uint8_t> encoded = encoder.encode(layers, config);
-	output.assign(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+	if (std::none_of(preTessellate.begin(), preTessellate.end(), [](bool b) { return b; })) {
+		std::vector<uint8_t> encoded = encoder.encode(layers, config);
+		output.assign(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+		return;
+	}
+
+	// Pre-tessellation is an encoder setting for the whole call, so encode the layers one by
+	// one. A tile is the layers' encodings one after the other, so the result is the same as
+	// encoding them together.
+	output.clear();
+	std::vector<mlt::Encoder::Layer> one(1);
+	for (std::size_t i = 0; i < layers.size(); i++) {
+		config.preTessellate = preTessellate[i];
+		if (config.preTessellate) warnIfNotAllPolygons(layers[i]);
+		one[0] = std::move(layers[i]);
+		std::vector<uint8_t> encoded = encoder.encode(one, config);
+		output.append(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+		layers[i] = std::move(one[0]);
+	}
 }
