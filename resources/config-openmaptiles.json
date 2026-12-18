@@ -15,7 +15,7 @@
 		"transportation":             { "minzoom": 4,  "maxzoom": 14, "simplify_below": 13, "simplify_level": 0.0003 },
 		"transportation_name":        { "minzoom": 8,  "maxzoom": 14 },
 
-		"building":          { "minzoom": 13, "maxzoom": 14 },
+		"building":          { "minzoom": 13, "maxzoom": 14, "repair_polygons": true },
 
 		"water":             { "minzoom": 6,  "maxzoom": 14, "simplify_below": 12, "simplify_level": 0.0003, "simplify_algorithm": "visvalingam", "repair_polygons": true },
 		"ocean":             { "minzoom": 0,  "maxzoom": 14, "source": "coastline/water_polygons.shp", "filter_below": 12, "filter_area": 0.5, "simplify_below": 13, "simplify_level": 0.0001, "simplify_algorithm": "visvalingam", "repair_polygons": true, "write_to": "water" },
