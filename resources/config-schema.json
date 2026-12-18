@@ -74,6 +74,9 @@
 					"z_order_ascending": { "type": "boolean" },
 					"simplify_algorithm": { "type": "string" },
 					"repair_polygons": { "type": "boolean" },
+					"pre_tessellate": { "type": "boolean" },
+					"pre_tessellate_minzoom": { "type": "integer", "minimum": 0 },
+					"pre_tessellate_maxzoom": { "type": "integer", "minimum": 0 },
 					"source": { "type": "string" },
 					"source_columns": {
 						"oneOf": [

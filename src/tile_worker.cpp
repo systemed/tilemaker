@@ -549,15 +549,20 @@ void outputProc(
 #ifdef TILEMAKER_WITH_MLT
 	if (sharedData.config.tileFormat == TileFormat::MLT) {
 		std::vector<mlt::Encoder::Layer> layers;
+		std::vector<bool> preTessellate;
 		for (auto lt = sharedData.layers.layerOrder.begin(); lt != sharedData.layers.layerOrder.end(); ++lt) {
 			if (signalStop) break;
-			MltLayerBuilder layer{sharedData.layers.layers[lt->at(0)].name, extent};
+			const LayerDef &ld = sharedData.layers.layers[lt->at(0)];
+			MltLayerBuilder layer{ld.name, extent};
 			ProcessLayer<MltBackend>(sources, attributeStore, coordinates, zoom, data, layer, bbox, *lt, sharedData);
-			if (!layer.layer.features.empty()) layers.push_back(std::move(layer.layer));
+			if (!layer.layer.features.empty()) {
+				layers.push_back(std::move(layer.layer));
+				preTessellate.push_back(ld.preTessellateAt(zoom));
+			}
 		}
 		// .pmtiles output is always gzipped
 		const bool compressed = sharedData.config.compress || sharedData.outputMode == OptionsParser::OutputMode::PMTiles;
-		encodeMltTile(layers, sharedData.config.includeID, compressed, outputdata);
+		encodeMltTile(layers, preTessellate, sharedData.config.includeID, compressed, outputdata);
 	} else
 #endif
 	{

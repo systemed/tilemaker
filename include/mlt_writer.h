@@ -115,7 +115,9 @@ private:
 };
 
 /// Encode the collected layers as an MLT tile. Empty layers are skipped.
+/// preTessellate says for each layer whether its polygons are written with triangles.
 /// Set compressed when the tile will be gzip/deflate compressed afterwards.
-void encodeMltTile(std::vector<mlt::Encoder::Layer>& layers, bool includeIds, bool compressed, std::string& output);
+void encodeMltTile(std::vector<mlt::Encoder::Layer>& layers, const std::vector<bool>& preTessellate,
+                   bool includeIds, bool compressed, std::string& output);
 
 #endif //_MLT_WRITER_H

@@ -443,6 +443,16 @@ void Config::readConfig(rapidjson::Document &jsonConfig, bool &hasClippingBox, B
 		if (it->value.HasMember("repair_polygons"))
 			layers.layers[layerNum].repairPolygons = it->value["repair_polygons"].GetBool();
 
+		// MLT pre-tessellation (store triangles with the polygons, so the client doesn't have to)
+		if (it->value.HasMember("pre_tessellate") && it->value["pre_tessellate"].GetBool()) {
+			LayerDef &layerDef = layers.layers[layerNum];
+			layerDef.preTessellate = true;
+			layerDef.preTessellateMinzoom = it->value.HasMember("pre_tessellate_minzoom") ? it->value["pre_tessellate_minzoom"].GetInt() : minZoom;
+			layerDef.preTessellateMaxzoom = it->value.HasMember("pre_tessellate_maxzoom") ? it->value["pre_tessellate_maxzoom"].GetInt() : maxZoom;
+			if (tileFormat != TileFormat::MLT)
+				cerr << "pre_tessellate in layer " << layerName << " only applies to MLT output (\"tile_format\": \"mlt\")" << endl;
+		}
+
 		// Decluttering (thinning out point features by the score their profile gives them)
 		if (it->value.HasMember("declutter_below")) {
 			LayerDef &layerDef = layers.layers[layerNum];
