@@ -274,8 +274,15 @@ static uint64_t availableMemoryBytes() {
 	return bytes;
 }
 
+#ifdef TILEMAKER_JEMALLOC
+// Read by jemalloc when it starts: transparent huge pages for its memory and its metadata,
+// which saves page faults. The MALLOC_CONF environment variable still overrides it.
+extern "C" const char *malloc_conf;
+const char *malloc_conf = "thp:always,metadata_thp:always";
+#endif
+
 int main(const int argc, const char* argv[]) {
-#ifdef __GLIBC__
+#if defined(__GLIBC__) && !defined(TILEMAKER_JEMALLOC)
 	// glibc raises its mmap threshold dynamically (up to 32/64 MB) once a large
 	// mmapped chunk is freed; multi-MB buffers then land in per-thread arenas
 	// that are never trimmed, inflating peak RSS. Setting malloc parameters

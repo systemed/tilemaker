@@ -92,6 +92,19 @@ BOOST_SYSTEM_LIB := $(shell printf 'int main(){return 0;}\n' | $(CXX) -x c++ - -
 LIB := -L$(PLATFORM_PATH)/lib -Wl,-rpath,$(PLATFORM_PATH)/lib $(LUA_LIBS) -lboost_program_options -lsqlite3 -lboost_filesystem $(BOOST_SYSTEM_LIB) -lshp -pthread
 INC := -I$(PLATFORM_PATH)/include -isystem ./include -I./src $(LUA_CFLAGS)
 
+# jemalloc copes much better than glibc's allocator with many threads: link it when it's
+# installed on Linux (libjemalloc-dev). Build with JEMALLOC=0 to leave it out.
+ifneq ($(JEMALLOC),0)
+  ifeq ($(shell uname -s 2>/dev/null),Linux)
+    JEMALLOC_LIBS := $(shell pkg-config --libs jemalloc 2>/dev/null)
+    ifneq ($(JEMALLOC_LIBS),)
+      LIB += $(JEMALLOC_LIBS)
+      CONFIG += -DTILEMAKER_JEMALLOC
+      $(info - linking jemalloc)
+    endif
+  endif
+endif
+
 # Targets
 .PHONY: test
 
