@@ -99,12 +99,12 @@ Some example runs, as a rough guide. All use the bundled OpenMapTiles configurat
 | Germany (4.9 GB) | 96 threads | 503 GB | | 13 s | 11.4 GB |
 | Germany | 16 vCPUs | 503 GB | | 43 s | 8.3 GB |
 | Germany | 8 vCPUs | 8 GB | `--store` | 1 min 42 s | 8 GB (limit) |
-| Planet (95 GB) | 96 threads | 503 GB | | 6 min 53 s[^planet] | 162 GB |
+| Planet (95 GB) | 96 threads | 503 GB | | 4 min 17 s[^planet] | 161 GB |
 | Planet | 16 vCPUs | 32 GB | `--store` | 1 h 9 min | 32 GB (limit) |
 
 Measured in December 2026 (tilemaker `aaa9f89`, data from October 2026) on an AMD EPYC 9454P (48 cores, 96 threads) with NVMe SSDs. Fewer CPUs were simulated by restricting tilemaker to that many hardware threads (two per core, like cloud vCPUs), less memory by a memory limit (cgroup). Your times will vary, mostly with the number of cores and, with `--store`, the speed of the disk. If an area doesn't fit in memory, use `--store` on an SSD; [RUNNING.md](docs/RUNNING.md) describes this and other performance options.
 
-[^planet]: Not the best this machine can do: other jobs were running on it during this run, and tilemaker was a default build. On the same machine while idle, built with GCC 14, Boost 1.83 and Lua 5.4 and run with jemalloc and transparent huge pages (see [RUNNING.md](docs/RUNNING.md)), the planet took about 3 minutes with the code that is now in tilemaker (see [discussion #977](https://github.com/systemed/tilemaker/discussions/977)).
+[^planet]: With the machine otherwise idle and a default build (GCC 11, Boost 1.74, the system's memory allocator). Run with jemalloc and transparent huge pages, the planet took 3 min 47 s; built with GCC 14 and Boost 1.83 as well, 3 min 13 s. The Docker image (Debian 13) took 3 min 45 s. See [RUNNING.md](docs/RUNNING.md).
 
 ## Your own configuration
 
