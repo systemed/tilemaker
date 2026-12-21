@@ -56,22 +56,25 @@ usage but runs faster.
 * `--shard-stores`: Group temporary storage by area. Reduces RAM usage on large files (e.g.
 whole planet) but runs slower.
 
-On Linux, large builds can also run faster with a different memory allocator. tilemaker
-allocates and frees a lot of small objects, and with many threads the jemalloc allocator copes
-with that better than the default one. Install it (on Debian/Ubuntu: `sudo apt install libjemalloc2`)
-and preload it when you run tilemaker:
+On Linux, tilemaker uses the jemalloc memory allocator when it was installed at build time
+(on Debian/Ubuntu: `sudo apt install libjemalloc-dev`; the Docker image has it). tilemaker
+allocates and frees a lot of small objects, and with many threads jemalloc copes with that much
+better than the default allocator. tilemaker also turns on huge pages for jemalloc's memory.
+CMake says whether it found jemalloc; `-DTILEMAKER_JEMALLOC=OFF` (CMake) or `make JEMALLOC=0`
+builds without it.
 
-    LD_PRELOAD=libjemalloc.so.2 tilemaker --input planet.osm.pbf --output planet.pmtiles ...
+A recent compiler and Boost help as well. The whole planet on a 96-thread server:
 
-(If the library isn't found, give its full path, e.g. `/usr/lib/x86_64-linux-gnu/libjemalloc.so.2`.)
-On a 48-core server this made the whole planet 14–17% faster at the default thread count
-and needed 7 GB less memory; a Germany extract at 32 threads was 4% faster. jemalloc is faster
-still with huge pages for its own memory too:
+| Build | Default allocator | jemalloc |
+|---|---|---|
+| GCC 11, Boost 1.74 (Ubuntu 22.04) | 4 min 17 s | 3 min 47 s |
+| GCC 14, Boost 1.83 (e.g. Debian 13) | 3 min 48 s | 3 min 13 s |
+
+A build without jemalloc can still use it, by preloading it when you run tilemaker:
 
     LD_PRELOAD=libjemalloc.so.2 MALLOC_CONF=thp:always,metadata_thp:always tilemaker ...
 
-On the planet with 96 threads, jemalloc made the run about 6% faster, and these huge-page settings
-another 2%.
+(If the library isn't found, give its full path, e.g. `/usr/lib/x86_64-linux-gnu/libjemalloc.so.2`.)
 
 On Linux, .pmtiles output is written with direct I/O (`O_DIRECT`), bypassing the page cache, which
 is considerably faster on a fast disk. Where the file system doesn't support it, tilemaker

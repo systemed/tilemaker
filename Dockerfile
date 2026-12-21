@@ -13,6 +13,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libboost-program-options-dev \
     libboost-filesystem-dev \
     libboost-system-dev \
+    libjemalloc-dev \
     luarocks \
     rapidjson-dev \
     cmake \
@@ -63,6 +64,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     lua-sql-sqlite3 \
     libboost-filesystem1.83.0 \
     libboost-program-options1.83.0 \
+    libjemalloc2 \
     $( [ -n "$BUILD_DEBUG" ] && echo gdb ) && \
     rm -rf /var/lib/apt/lists/*
 
